@@ -33,7 +33,7 @@ def test_requires_exactly_three_queries(settings):
 
 def test_screening_ignores_unknown_ids_and_bad_json(settings):
     ids = [W(1), W(2)]
-    bad = [turn(text="not json at all")]
+    bad = [turn(text="not json at all"), turn(text="[]")]  # 2nd reply: the one-time re-send of missing papers
     llm = FakeLLM(bad)
     result = run_baseline(req(), QUERIES, llm=llm, search_backend=FakeOpenAlex(), settings=settings)
     assert result.label_counts["Relevant"] == 0 and result.selected == []
@@ -41,7 +41,7 @@ def test_screening_ignores_unknown_ids_and_bad_json(settings):
         {"paper_id": "W9999999999", "label": "Relevant", "reason": "Invented paper id."},
         {"paper_id": ids[0], "label": "Highly Relevant", "reason": "Invalid label value."},
         {"paper_id": ids[1], "label": "Relevant", "reason": "Valid entry here."},
-    ]))])
+    ])), turn(text="[]")])  # 2nd reply: the one-time re-send of missing papers
     result2 = run_baseline(req(), QUERIES, llm=llm2, search_backend=FakeOpenAlex(), settings=settings)
     assert result2.selected_ids == [ids[1]]
 
@@ -53,7 +53,7 @@ def test_search_errors_count_against_the_three_but_do_not_crash(settings):
 
 
 def test_compare_lines(settings):
-    result = run_baseline(req(), QUERIES, llm=FakeLLM([reply(W(1))]), search_backend=FakeOpenAlex(), settings=settings)
+    result = run_baseline(req(), QUERIES, llm=FakeLLM([reply(W(1)), turn(text="[]")]), search_backend=FakeOpenAlex(), settings=settings)
     agent = {"label_counts": result.label_counts, "selected_ids": [W(1)], "status": "partial",
              "searches_used": 1, "queries": ["adaptive learning"]}
     text = "\n".join(compare(agent, result))

@@ -16,6 +16,7 @@ from backend.agent.schemas import (
     RelevanceLabel,
     ResearchRequest,
     ResearchResult,
+    ScreenedEntry,
     ScreenedPaper,
     SelectedPaper,
 )
@@ -75,17 +76,36 @@ def build_screened_papers(state: RunState, selected_ids: List[str]) -> List[Scre
     return papers
 
 
+def build_screened(state: RunState) -> List[ScreenedEntry]:
+    """Every registry paper with full metadata (incl. abstract), screened or not, in discovery order."""
+    entries = []
+    for pid, meta in state.registry.items():
+        assessment = state.assessments.get(pid)
+        origin = state.origins.get(pid)
+        entries.append(ScreenedEntry(
+            metadata=meta,
+            label=assessment.label if assessment else None,
+            reason=assessment.reason if assessment else None,
+            confidence=assessment.confidence if assessment else None,
+            found_by_step=origin.step if origin else 0,
+            found_via="related" if origin and origin.tool == "find_related_papers" else "search",
+        ))
+    return entries
+
+
 def build_funnel(state: RunState, selected_ids: List[str]) -> Funnel:
     """Funnel totals from the RunState counters (successful searches only)."""
     totals = state.search_totals
+    screened = sum(1 for pid in state.registry if pid in state.assessments)
     return Funnel(
         returned=totals.returned,
         dropped_invalid=totals.dropped_invalid,
         dropped_year=totals.dropped_year,
         dropped_duplicate=totals.dropped_duplicate,
         unique_found=len(state.registry),
-        screened=sum(1 for pid in state.registry if pid in state.assessments),
+        screened=screened,
         selected=len(selected_ids),
+        unscreened=len(state.registry) - screened,
     )
 
 
@@ -101,6 +121,7 @@ def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime]
             metadata=state.registry[pid],
             label=state.assessments[pid].label,
             reason=state.assessments[pid].reason,
+            confidence=state.assessments[pid].confidence,
         )
         for pid in ids
     ]
@@ -135,6 +156,8 @@ def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime]
         finished_at=finished_at or dt.datetime.now(dt.timezone.utc),
         screened_papers=build_screened_papers(state, ids),
         funnel=build_funnel(state, ids),
+        screened=build_screened(state),
+        model_version=state.model_version,
     )
 
 
@@ -179,12 +202,17 @@ def run_research(
         log.guard("CRITERIA_FALLBACK", None, message=warning)
     system_instruction = build_system_instruction(criteria_text)
 
+    current_step = {"step": 0}
+    if hasattr(llm, "set_retry_listener"):  # optional: only clients that support it (GeminiClient)
+        llm.set_retry_listener(lambda info: log.log("llm_retry", current_step["step"], **info))
+
     contents: List[types.Content] = [
         types.Content(role="user", parts=[types.Part.from_text(text=task_message(request, settings))])
     ]
     tools = registry.tools()
 
     for step in range(1, settings.max_model_steps + 1):
+        current_step["step"] = step
         log.log("model_request", step, messages=len(contents))
         try:
             resp = llm.generate(contents, tools, system_instruction)
@@ -197,8 +225,10 @@ def run_research(
         log.log(
             "model_response", step, text=resp.text,
             function_calls=[{"name": c.name, "args": dict(c.args or {})} for c in resp.function_calls],
-            usage=resp.usage, finish_reason=resp.finish_reason,
+            usage=resp.usage, finish_reason=resp.finish_reason, model_version=resp.model_version,
         )
+        if resp.model_version:
+            state.model_version = resp.model_version
         # Keep the model's Content object exactly as received (preserves thought signatures).
         contents.append(resp.content)
 
@@ -227,6 +257,8 @@ def run_research(
     else:
         state.terminated_by = "step_cap"
 
+    if hasattr(llm, "set_retry_listener"):
+        llm.set_retry_listener(None)  # do not log into this run's file from a later run
     if owns_backend and hasattr(backend, "close"):
         backend.close()
     result = build_result(state, model_name)

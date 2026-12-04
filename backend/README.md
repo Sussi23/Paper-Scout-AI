@@ -187,8 +187,8 @@ Mọi con số đều do code tính, không gửi cho model và không lấy t�
 | `found_at_step`, `found_by_tool`, `found_via` | bước, công cụ và truy vấn đã tìm ra bài lần đầu; `found_via` là chuỗi truy vấn của `search_papers`, hoặc `related:<seed_id>` với `find_related_papers` |
 
 **`funnel`**: phễu tổng hợp qua các lượt tìm thành công: `returned`, `dropped_invalid`, `dropped_year`,
-`dropped_duplicate`, `unique_found`, `screened`, `selected`. Luôn đúng:
-`returned == dropped_invalid + dropped_year + dropped_duplicate + unique_found`.
+`dropped_duplicate`, `unique_found`, `screened`, `selected`, và `unscreened` (= `unique_found - screened`, thêm ở
+đợt 2; kết quả cũ không có). Luôn đúng: `returned == dropped_invalid + dropped_year + dropped_duplicate + unique_found`.
 
 Ví dụ **minh hoạ** (dữ liệu giả từ fixture test, KHÔNG phải kết quả thật; đã rút gọn):
 
@@ -228,6 +228,29 @@ Ví dụ **minh hoạ** (dữ liệu giả từ fixture test, KHÔNG phải kế
 Lưu ý cho giao diện: `tool_history[].args` của `record_screening` chứa toàn bộ danh sách đánh giá model gửi (có thể
 rất dài, hàng chục mục), nên **không nên hiển thị thô**; hãy dùng `metrics` và `screened_papers` thay thế.
 Schema đầy đủ của các trường này hiển thị tại `/docs` (mục `ResearchResult`, `StepMetrics`, `ScreenedPaper`, `Funnel`).
+
+### Trường bổ sung đợt 2: `confidence`, `screened`, `model_version`
+
+Vẫn chỉ thêm, không đổi trường cũ. Kết quả cũ thiếu các trường này (`confidence` coi như `"medium"`, `screened` là `[]`,
+`model_version` là `null`).
+
+| Trường | Kiểu | Ý nghĩa |
+|---|---|---|
+| `selected[].confidence` | `"high"` / `"medium"` / `"low"` | độ chắc chắn model gán cho nhãn; thiếu hoặc sai thì code đặt `"medium"` |
+| `screened` | mảng `ScreenedEntry` | MỌI bài trong lần chạy, theo thứ tự phát hiện: `metadata` (đầy đủ, **có abstract**), `label`, `reason`, `confidence` (`null` nếu chưa sàng lọc), `found_by_step`, `found_via` (`"search"` hoặc `"related"`) |
+| `model_version` | string hoặc `null` | phiên bản model mà API báo đã thực sự trả lời (giá trị cuối cùng thấy được) |
+| CSV: cột `Confidence` | | thêm ở cuối, sau `Relevance Reason` |
+
+So với `screened_papers` (đợt 1, không có abstract, `found_via` là chuỗi truy vấn), `screened` nặng hơn vì có abstract;
+nó phục vụ việc đánh giá (`scripts/build_label_pool.py`). Giao diện có thể tiếp tục dùng `screened_papers`.
+
+Thay đổi hành vi cần biết:
+- **Thứ tự `selected`**: Relevant trước, rồi Possibly Relevant; trong mỗi nhóm xếp theo `confidence` (high > medium > low),
+  rồi bài có abstract trước, rồi thứ tự phát hiện. Trước đây chỉ theo thứ tự phát hiện.
+- **Luật abstract do code ép**: bài không có abstract hoặc abstract ngắn hơn 150 ký tự mà model gắn Relevant sẽ bị hạ thành
+  Possibly Relevant (guard `ABSTRACT_REQUIRED`), cả ở agent lẫn baseline.
+- Log có thêm sự kiện `llm_retry` (mỗi lần client thử lại Gemini: `attempt`, `code`, `status`, `delay_s`), guard
+  `ABSTRACT_REQUIRED` và `YEAR_IGNORED`, và `model_version` trong `model_response`.
 
 ### `GET /api/runs/{run_id}`
 
@@ -320,6 +343,8 @@ Các script:
 | `scripts/scan_secrets.py` | quét file/lịch sử git tìm secret bị lộ (không in giá trị) | không |
 | `scripts/check_env_example.py` | so tên biến trong `config.py` với `.env.example` | không |
 | `scripts/verify_clean_clone.py` | clone repo vào thư mục tạm, cài đặt, chạy test và thử khởi động server | không |
+| `scripts/build_label_pool.py <name>` | gộp bài của agent và baseline thành file gán nhãn MÙ (`evaluation/pools/<name>_to_label.csv`) và file khoá | không |
+| `scripts/score_labels.py <name>` | chấm agent và baseline theo nhãn người gán: precision, recall trong pool, Cohen's kappa | không |
 
 `python scripts/show_log.py demo/logs/e29b2bbd33a4.jsonl` hiển thị timeline của lần chạy mẫu.
 
@@ -381,8 +406,8 @@ Mỗi lần chạy ghi `logs/{run_id}.jsonl`, mỗi dòng một sự kiện: `ru
   (tối đa 90 giây) hoặc nhận HTTP 429.
 - Nhãn mức độ liên quan là phán đoán của Gemini dựa trên tên bài và abstract. Chưa có bộ đánh giá đối chiếu nên chất
   lượng nhãn chưa được đo.
-- Quy tắc "bài không có abstract thì không bao giờ được gắn Relevant" chỉ nằm trong prompt và tiêu chí sàng lọc,
-  code chưa ép cứng. (Trong 3 lần demo không có bài Relevant nào thiếu abstract.)
+- Quy tắc "bài không có abstract thì không bao giờ được gắn Relevant" nay được code ép (ngưỡng 150 ký tự, guard
+  `ABSTRACT_REQUIRED`). Các log demo trong `demo/` được tạo TRƯỚC thay đổi này.
 - Quota gói miễn phí: giới hạn của Gemini phụ thuộc model và key. Khi gặp 429/503, client chờ 4, 8, 16 giây và thử lại
   tối đa 3 lần, sau đó lần chạy kết thúc với `status: "error"`; key OpenAlex miễn phí có ngân sách nhỏ mỗi ngày
   (khoảng 1 USD/ngày; một lượt tìm từ khoá tốn khoảng 0,001 USD). Khi chạy demo nhiều lần trong một ngày, Gemini đã

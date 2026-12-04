@@ -106,8 +106,9 @@ class FakeLLM:
 
     model = "fake-model"
 
-    def __init__(self, script: Sequence[ScriptItem]) -> None:
+    def __init__(self, script: Sequence[ScriptItem], model_version: Optional[str] = None) -> None:
         self.script = list(script)
+        self.model_version = model_version
         self.requests: List[List[types.Content]] = []
         self.system_instructions: List[str] = []
         self.tools_seen: List[Any] = []
@@ -122,4 +123,6 @@ class FakeLLM:
         if isinstance(item, Exception):
             raise item
         content = item(contents) if callable(item) else item
-        return LLMResponse.from_content(content, usage={"total_token_count": 1}, finish_reason="STOP")
+        return LLMResponse.from_content(
+            content, usage={"total_token_count": 1}, finish_reason="STOP", model_version=self.model_version
+        )

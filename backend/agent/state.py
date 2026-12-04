@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from backend.agent.schemas import (
     PaperAssessment,
@@ -12,6 +12,7 @@ from backend.agent.schemas import (
     ResearchRequest,
     ToolCallLog,
 )
+from backend.agent.screening_rules import has_usable_abstract
 from backend.config import Settings
 from backend.tools.processing import FilterStats, SeenIndex
 
@@ -48,6 +49,8 @@ class RunState:
     started_at: dt.datetime = field(default_factory=lambda: dt.datetime.now(dt.timezone.utc))
     origins: Dict[str, PaperOrigin] = field(default_factory=dict)
     search_totals: FilterStats = field(default_factory=FilterStats)  # funnel counters, successful searches only
+    used_seeds: Set[str] = field(default_factory=set)  # seeds already expanded with find_related_papers
+    model_version: Optional[str] = None  # last model version reported by the API
 
     # -- budget ---------------------------------------------------------------------------
     @property
@@ -95,7 +98,17 @@ class RunState:
             "relevant_so_far": len(self.ids_with_label(RelevanceLabel.RELEVANT)),
             "possibly_so_far": len(self.ids_with_label(RelevanceLabel.POSSIBLY_RELEVANT)),
             "unscreened_ids": self.unscreened_ids(),
+            "searches_used": self.searches_used,
+            "searches_remaining": self.searches_remaining,
         }
+
+    def eligible_seeds(self) -> List[str]:
+        """Relevant / Possibly Relevant papers not yet used as a find_related_papers seed (discovery order)."""
+        wanted = (RelevanceLabel.RELEVANT, RelevanceLabel.POSSIBLY_RELEVANT)
+        return [
+            pid for pid in self.registry
+            if pid in self.assessments and self.assessments[pid].label in wanted and pid not in self.used_seeds
+        ]
 
     def budget(self) -> Dict[str, int]:
         return {"searches_used": self.searches_used, "searches_remaining": self.searches_remaining}
@@ -107,6 +120,19 @@ class RunState:
         return counts
 
     def selected_ids(self) -> List[str]:
-        """All Relevant, then Possibly Relevant (discovery order), cut at num_papers."""
-        ids = self.ids_with_label(RelevanceLabel.RELEVANT) + self.ids_with_label(RelevanceLabel.POSSIBLY_RELEVANT)
+        """Relevant first, then Possibly Relevant; inside each group: confidence high > medium > low, then
+        papers with a usable abstract, then discovery order. Cut at num_papers."""
+        order = {pid: i for i, pid in enumerate(self.registry)}
+        rank = {"high": 0, "medium": 1, "low": 2}
+
+        def key(pid: str):
+            return (
+                rank.get(self.assessments[pid].confidence, 1),
+                0 if has_usable_abstract(self.registry[pid]) else 1,
+                order[pid],
+            )
+
+        ids = sorted(self.ids_with_label(RelevanceLabel.RELEVANT), key=key) + sorted(
+            self.ids_with_label(RelevanceLabel.POSSIBLY_RELEVANT), key=key
+        )
         return ids[: self.request.num_papers]
