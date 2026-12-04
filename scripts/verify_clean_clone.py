@@ -1,7 +1,7 @@
 """Verify that a clean clone of the repository installs, passes its tests and starts without a .env file.
 
 Usage (from anywhere inside the repo, any OS):
-    python scripts/verify_clean_clone.py [--branch backend] [--expect-passed 124]
+    python scripts/verify_clean_clone.py [--branch backend] [--min-tests 162]
 
 Steps: clone the branch into a temp dir OUTSIDE the repo -> create a venv -> install
 backend/requirements-dev.txt -> run pytest with every GEMINI_*/OPENALEX_* variable removed ->
@@ -33,6 +33,8 @@ CONFIG_NAMES = {
     "ALLOWED_ORIGINS", "LOG_DIR", "RUNS_DIR", "CRITERIA_PATH",
 }
 EXPECTED_MISSING = ("GEMINI_API_KEY", "GEMINI_MODEL", "OPENALEX_API_KEY")
+MIN_TESTS = 162  # tests collected by the offline suite when this was set; more is fine, fewer fails
+_OUTCOME = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)")
 
 
 def venv_python(venv: Path) -> Path:
@@ -82,7 +84,7 @@ def check(ok: bool, label: str, failures: List[str], detail: str = "") -> None:
         failures.append(label)
 
 
-def verify(branch: str, expect_passed: int) -> int:
+def verify(branch: str, min_tests: int) -> int:
     tmp = Path(tempfile.mkdtemp(prefix="paperscout-verify-"))
     failures: List[str] = []
     server: Optional[subprocess.Popen] = None
@@ -108,10 +110,11 @@ def verify(branch: str, expect_passed: int) -> int:
         print("3. running pytest without any GEMINI_*/OPENALEX_* variable")
         r = run([str(py), "-m", "pytest", "-p", "no:cacheprovider"], clone, clean_env())
         out = r.stdout + r.stderr
-        passed = re.search(r"(\d+) passed", out)
-        count = int(passed.group(1)) if passed else -1
+        summary = out.strip().splitlines()[-1] if out.strip() else ""
+        outcomes = {kind: int(n) for n, kind in _OUTCOME.findall(summary)}
+        collected = sum(outcomes.values())  # deselected (live) tests are not counted
         check(r.returncode == 0, "pytest exit code 0", failures, out[-800:])
-        check(count == expect_passed, f"{expect_passed} tests passed (got {count})", failures)
+        check(collected >= min_tests, f"at least {min_tests} tests collected (got {collected}: {summary})", failures)
 
         print("4. starting uvicorn without .env and probing the API")
         port = free_port()
@@ -166,13 +169,13 @@ def verify(branch: str, expect_passed: int) -> int:
 
 
 def main(argv: List[str]) -> int:
-    branch, expect = "backend", 124
+    branch, minimum = "backend", MIN_TESTS
     for i, arg in enumerate(argv):
         if arg == "--branch":
             branch = argv[i + 1]
-        if arg == "--expect-passed":
-            expect = int(argv[i + 1])
-    return verify(branch, expect)
+        if arg in ("--min-tests", "--expect-passed"):  # --expect-passed kept as an alias
+            minimum = int(argv[i + 1])
+    return verify(branch, minimum)
 
 
 if __name__ == "__main__":

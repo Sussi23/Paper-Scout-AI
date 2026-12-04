@@ -5,6 +5,7 @@ result so the agent loop never crashes. Metadata never flows back from the model
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import time
@@ -14,7 +15,16 @@ from typing import Any, Dict, List, Optional
 from google.genai import types
 
 from backend.agent.run_logger import RunLogger, redact_secrets
-from backend.agent.schemas import MIN_YEAR, PaperMetadata, RelevanceLabel, StepMetrics, ToolCallLog, max_year
+from backend.agent.schemas import (
+    CONFIDENCE_LEVELS,
+    MIN_YEAR,
+    PaperMetadata,
+    RelevanceLabel,
+    StepMetrics,
+    ToolCallLog,
+    max_year,
+)
+from backend.agent.screening_rules import enforce_label_rules, has_usable_abstract, normalize_confidence
 from backend.agent.state import RunState
 from backend.config import Settings
 from backend.tools.processing import normalize_title
@@ -33,6 +43,7 @@ SEED_NOT_ELIGIBLE = "SEED_NOT_ELIGIBLE"
 UNSCREENED_PAPERS_REMAIN = "UNSCREENED_PAPERS_REMAIN"
 PREMATURE_FINISH_CONFIRM = "PREMATURE_FINISH_CONFIRM"
 INTERNAL_ERROR = "INTERNAL_ERROR"  # extra code: unexpected exception inside a tool
+YEAR_IGNORED = "YEAR_IGNORED"  # guard: unbounded-looking year from the model dropped (request has no bound)
 
 MAX_REASON_CHARS = 600
 MAX_RATIONALE_LOG_CHARS = 500
@@ -122,8 +133,13 @@ def _declarations() -> List[types.FunctionDeclaration]:
                                 "paper_id": {"type": "string"},
                                 "label": {"type": "string", "enum": [label.value for label in RelevanceLabel]},
                                 "reason": {"type": "string", "description": "1-3 sentences, based only on the title/abstract."},
+                                "confidence": {
+                                    "type": "string",
+                                    "enum": list(CONFIDENCE_LEVELS),
+                                    "description": "How sure you are of this label, from the title/abstract alone.",
+                                },
                             },
-                            "required": ["paper_id", "label", "reason"],
+                            "required": ["paper_id", "label", "reason", "confidence"],
                         },
                     },
                     "rationale": _RATIONALE,
@@ -169,21 +185,28 @@ def _required_str(name: str, value: Any) -> str:
 
 
 def _year(name: str, value: Any) -> Optional[int]:
-    year = _opt_int(name, value)
+    return _check_year(name, _opt_int(name, value))
+
+
+def _check_year(name: str, year: Optional[int]) -> Optional[int]:
     if year is not None and not MIN_YEAR <= year <= max_year():
         raise ToolError(INVALID_ARGS, f"'{name}' must be between {MIN_YEAR} and {max_year()}.")
     return year
 
 
 def _paper_view(paper: PaperMetadata, max_chars: int) -> Dict[str, Any]:
-    """Compact paper record for the model: no DOI/authors, abstract truncated."""
+    """Compact paper record for the model: no DOI/authors, abstract truncated.
+
+    `has_abstract` is True only when the abstract is long enough for a Relevant label (same threshold as
+    the code-enforced rule); `abstract_chars` is the full abstract length (0 when missing)."""
     abstract = paper.abstract
     truncated = abstract is not None and len(abstract) > max_chars
     return {
         "paper_id": paper.paper_id,
         "title": paper.title,
         "year": paper.year,
-        "has_abstract": abstract is not None,
+        "has_abstract": has_usable_abstract(paper),
+        "abstract_chars": len(abstract) if abstract is not None else 0,
         "abstract": abstract[:max_chars] if abstract is not None else None,
         "abstract_truncated": truncated,
     }
@@ -305,6 +328,21 @@ class ToolRegistry:
             )
         return eff_from, eff_to
 
+    @staticmethod
+    def _ignore_unbounded_years(
+        state: RunState, asked_from: Optional[int], asked_to: Optional[int], step: int, log: RunLogger
+    ):
+        """When the request has no bound on a side, a model value at the extreme (year_from <= MIN_YEAR,
+        year_to >= the current year) means "no limit": treat it as None and log YEAR_IGNORED."""
+        ignored = {}
+        if state.request.year_from is None and asked_from is not None and asked_from <= MIN_YEAR:
+            ignored["year_from"], asked_from = asked_from, None
+        if state.request.year_to is None and asked_to is not None and asked_to >= dt.date.today().year:
+            ignored["year_to"], asked_to = asked_to, None
+        if ignored:
+            log.guard(YEAR_IGNORED, step, ignored=ignored)
+        return asked_from, asked_to
+
     def _limit(self, value: Any) -> int:
         asked = _opt_int("limit", value)
         cap = self._settings.search_page_size
@@ -367,8 +405,11 @@ class ToolRegistry:
             raise ToolError(EMPTY_QUERY, "'query' must not be empty.")
         query = _required_str("query", query)
         _required_str("rationale", args.get("rationale"))
-        asked_from = _year("year_from", args.get("year_from"))
-        asked_to = _year("year_to", args.get("year_to"))
+        asked_from = _opt_int("year_from", args.get("year_from"))
+        asked_to = _opt_int("year_to", args.get("year_to"))
+        asked_from, asked_to = self._ignore_unbounded_years(state, asked_from, asked_to, step, log)
+        asked_from = _check_year("year_from", asked_from)
+        asked_to = _check_year("year_to", asked_to)
         limit = self._limit(args.get("limit"))
         eff_from, eff_to = self._effective_years(state, asked_from, asked_to, step, log)
 
@@ -402,6 +443,7 @@ class ToolRegistry:
         outcome = find_related(
             self._backend, seed, year_from=eff_from, year_to=eff_to, limit=limit, seen=state.seen
         )
+        state.used_seeds.add(seed)
         response = self._search_result(state, outcome, step=step, tool="find_related_papers", via=f"related:{seed}")
         return ToolOutcome(
             response, self._search_summary(f"find_related_papers({seed})", outcome), metrics=self._search_metrics(outcome)
@@ -418,6 +460,7 @@ class ToolRegistry:
         rejected: List[Dict[str, str]] = []
         relabeled = 0
         labels_this_step = {label.value: 0 for label in RelevanceLabel}
+        adjusted: List[Dict[str, str]] = []
 
         def reject(pid: Any, code: str, message: str) -> None:
             rejected.append({"paper_id": str(pid), "code": code, "message": message})
@@ -442,18 +485,29 @@ class ToolRegistry:
                 reject(pid, INVALID_ARGS, "reason must be a non-empty string (at least 5 characters).")
                 continue
             reason = reason.strip()[:MAX_REASON_CHARS]
+            # only paper_id/label/reason/confidence are read; any extra field the model sent is ignored.
+            # A missing or invalid confidence defaults to "medium" and never rejects the item.
+            assessment = PaperAssessment(
+                paper_id=pid, label=label, reason=reason, confidence=normalize_confidence(item.get("confidence"))
+            )
+            assessment, guard_code = enforce_label_rules(state.registry[pid], assessment)
+            if guard_code:
+                adjusted.append({"paper_id": pid, "from": label.value, "to": assessment.label.value, "code": guard_code})
+                log.guard(guard_code, step, tool="record_screening", paper_id=pid,
+                          message=f"{label.value} -> {assessment.label.value}: abstract missing or too short")
             previous = state.assessments.get(pid)
-            if previous is not None and previous.label != label:
+            if previous is not None and previous.label != assessment.label:
                 relabeled += 1
-                log.log("relabel", step, paper_id=pid, old=previous.label.value, new=label.value)
-            # only paper_id/label/reason are read; any extra field the model sent is ignored
-            state.assessments[pid] = PaperAssessment(paper_id=pid, label=label, reason=reason)
+                log.log("relabel", step, paper_id=pid, old=previous.label.value, new=assessment.label.value)
+            state.assessments[pid] = assessment
             accepted.append(pid)
-            labels_this_step[label.value] += 1
+            labels_this_step[assessment.label.value] += 1
 
         summary = f"record_screening -> {len(accepted)} ghi nhận, {len(rejected)} từ chối"
         if relabeled:
             summary += f", {relabeled} gắn nhãn lại"
+        if adjusted:
+            summary += f", {len(adjusted)} hạ nhãn (thiếu abstract)"
         metrics = {
             "accepted": len(accepted), "rejected": len(rejected), "relabeled": relabeled,
             "labels_this_step": labels_this_step,
@@ -466,7 +520,8 @@ class ToolRegistry:
                 summary, status="rejected", error_code=first, metrics=metrics,
             )
         response: Dict[str, Any] = {
-            "status": "ok", "accepted": accepted, "rejected": rejected, "progress": state.progress()
+            "status": "ok", "accepted": accepted, "rejected": rejected, "adjusted": adjusted,
+            "progress": state.progress(),
         }
         return ToolOutcome(response, summary, metrics=metrics)
 
@@ -483,11 +538,16 @@ class ToolRegistry:
         progress = state.progress()
         if progress["relevant_so_far"] < progress["target"] and state.searches_remaining > 0 and not state.finish_confirm_asked:
             state.finish_confirm_asked = True
+            seeds = state.eligible_seeds()
             raise ToolError(
                 PREMATURE_FINISH_CONFIRM,
+                f"searches_used {state.searches_used} of {state.settings.max_searches}: "
                 f"{state.searches_remaining} searches remain and only {progress['relevant_so_far']}/"
                 f"{progress['target']} Relevant papers were found. Finish only if you judge that searching "
-                "more would not help: state why and call finish_research again to confirm.",
+                "more would not help: state why and call finish_research again to confirm."
+                + (f" Unused seeds for find_related_papers: {', '.join(seeds[:MAX_IDS_IN_MESSAGE])}." if seeds else ""),
+                budget=state.budget(),
+                eligible_seeds=seeds,
             )
         state.finished = True
         state.finish_reason = reason

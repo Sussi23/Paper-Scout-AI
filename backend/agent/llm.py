@@ -41,6 +41,7 @@ class LLMResponse:
     function_calls: List[types.FunctionCall] = field(default_factory=list)
     usage: Dict[str, int] = field(default_factory=dict)
     finish_reason: Optional[str] = None
+    model_version: Optional[str] = None  # what the API says actually served the call
 
     @classmethod
     def from_content(
@@ -48,12 +49,17 @@ class LLMResponse:
         content: types.Content,
         usage: Optional[Dict[str, int]] = None,
         finish_reason: Optional[str] = None,
+        model_version: Optional[str] = None,
     ) -> "LLMResponse":
         """Derive text and function calls from a model Content."""
         parts = content.parts or []
         text = "".join(p.text for p in parts if p.text and not p.thought)
         calls = [p.function_call for p in parts if p.function_call is not None]
-        return cls(content=content, text=text, function_calls=calls, usage=usage or {}, finish_reason=finish_reason)
+        return cls(content=content, text=text, function_calls=calls, usage=usage or {},
+                   finish_reason=finish_reason, model_version=model_version)
+
+
+RetryListener = Callable[[Dict[str, Any]], None]
 
 
 class LLMClient(Protocol):
@@ -92,6 +98,7 @@ class GeminiClient:
         self._clock = clock
         self._secrets = [s for s in [api_key, *secrets] if s]
         self._last_call: Optional[float] = None
+        self._retry_listener: Optional[RetryListener] = None
         self._client = client or genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
 
     def _throttle(self) -> None:
@@ -118,13 +125,43 @@ class GeminiClient:
     def _safe(self, text: str) -> str:
         return redact_secrets(text, self._secrets)[:400]
 
+    def set_retry_listener(self, listener: Optional[RetryListener]) -> None:
+        """Called on every retry with {"attempt", "code", "status", "delay_s"} (None detaches it)."""
+        self._retry_listener = listener
+
+    def _notify_retry(self, attempt: int, error: LLMError, delay: float) -> None:
+        if self._retry_listener is None:
+            return
+        try:
+            self._retry_listener({"attempt": attempt, "code": error.code, "status": error.status, "delay_s": delay})
+        except Exception:  # a broken listener must never break the call
+            logger.exception("retry listener failed")
+
     def generate(
         self,
         contents: Sequence[types.Content],
         tools: Sequence[types.Tool],
         system_instruction: str,
     ) -> LLMResponse:
-        config = self._config(tools, system_instruction)
+        return self._call(contents, self._config(tools, system_instruction))
+
+    def generate_json(
+        self,
+        contents: Sequence[types.Content],
+        system_instruction: str,
+        response_schema: Dict[str, Any],
+    ) -> LLMResponse:
+        """Structured output: the reply text is JSON matching `response_schema` (a JSON Schema dict)."""
+        kwargs: Dict[str, Any] = dict(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_json_schema=response_schema,
+        )
+        if self._temperature is not None:
+            kwargs["temperature"] = self._temperature
+        return self._call(contents, types.GenerateContentConfig(**kwargs))
+
+    def _call(self, contents: Sequence[types.Content], config: types.GenerateContentConfig) -> LLMResponse:
         last: Optional[LLMError] = None
         for attempt in range(self._max_retries + 1):
             self._throttle()
@@ -151,6 +188,7 @@ class GeminiClient:
             if attempt < self._max_retries:
                 delay = min(4.0 * (2 ** attempt), MAX_BACKOFF_SECONDS)
                 logger.warning("Gemini %s, retry %d/%d in %.0fs", last.code, attempt + 1, self._max_retries, delay)
+                self._notify_retry(attempt + 1, last, delay)
                 self._sleep(delay)
         assert last is not None
         raise last
@@ -167,4 +205,8 @@ class GeminiClient:
         finish = getattr(candidate.finish_reason, "name", None) or (
             str(candidate.finish_reason) if candidate.finish_reason else None
         )
-        return LLMResponse.from_content(candidate.content, usage=usage, finish_reason=finish)
+        version = getattr(resp, "model_version", None)
+        return LLMResponse.from_content(
+            candidate.content, usage=usage, finish_reason=finish,
+            model_version=version if isinstance(version, str) else None,
+        )

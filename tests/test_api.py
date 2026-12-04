@@ -191,7 +191,9 @@ def test_api_contract_new_fields(api):
 
     export = client.get(f"/api/exports/{body['run_id']}")
     rows = list(csv.reader(export.content.decode("utf-8-sig").splitlines()))
-    assert rows[0] == ["Title", "Authors", "Year", "DOI", "Source URL", "Abstract", "Relevance", "Relevance Reason"]
+    assert rows[0] == [
+        "Title", "Authors", "Year", "DOI", "Source URL", "Abstract", "Relevance", "Relevance Reason", "Confidence",
+    ]
     assert len(rows) - 1 == len(body["selected"]) == 3  # CSV still holds only the selected papers
 
 

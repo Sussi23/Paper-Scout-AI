@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MIN_YEAR = 1900
+CONFIDENCE_LEVELS = ("high", "medium", "low")
+Confidence = Literal["high", "medium", "low"]
 
 
 def max_year() -> int:
@@ -98,6 +100,7 @@ class PaperAssessment(BaseModel):
     paper_id: str
     label: RelevanceLabel
     reason: str = Field(min_length=5, max_length=600)
+    confidence: Confidence = "medium"
 
 
 class SelectedPaper(BaseModel):
@@ -106,6 +109,7 @@ class SelectedPaper(BaseModel):
     metadata: PaperMetadata
     label: RelevanceLabel
     reason: str
+    confidence: Confidence = "medium"
 
 
 class StepMetrics(BaseModel):
@@ -168,6 +172,20 @@ class ScreenedPaper(BaseModel):
     found_via: str = ""  # the search query, or "related:<seed_id>"
 
 
+class ScreenedEntry(BaseModel):
+    """Every registry paper with full metadata (incl. abstract), for evaluation pools.
+
+    `label`, `reason` and `confidence` are None when the paper was never screened.
+    """
+
+    metadata: PaperMetadata
+    label: Optional[RelevanceLabel] = None
+    reason: Optional[str] = None
+    confidence: Optional[Confidence] = None
+    found_by_step: int = 0
+    found_via: Literal["search", "related"] = "search"
+
+
 class Funnel(BaseModel):
     """Totals over successful searches. Invariant:
     returned == dropped_invalid + dropped_year + dropped_duplicate + unique_found."""
@@ -179,6 +197,7 @@ class Funnel(BaseModel):
     unique_found: int = 0
     screened: int = 0
     selected: int = 0
+    unscreened: int = 0  # unique_found - screened (added later; older results do not have it)
 
 
 class ResearchResult(BaseModel):
@@ -202,3 +221,5 @@ class ResearchResult(BaseModel):
     # added later; results saved before these existed still validate with the defaults
     screened_papers: List[ScreenedPaper] = Field(default_factory=list)
     funnel: Optional[Funnel] = None
+    screened: List[ScreenedEntry] = Field(default_factory=list)
+    model_version: Optional[str] = None  # model version reported by the API (last value seen)

@@ -594,7 +594,7 @@ def test_funnel_identity(settings):
 
     base = run_baseline(
         req(), ["adaptive learning", "learning analytics", "virtual reality education"],
-        llm=FakeLLM([turn(text="[]")]), search_backend=FakeOpenAlex(), settings=settings,
+        llm=FakeLLM([turn(text="[]"), turn(text="[]")]), search_backend=FakeOpenAlex(), settings=settings,
     )
     _assert_funnel_identity(base.funnel)
     assert base.funnel.returned == 17 and base.funnel.unique_found == 10
