@@ -223,3 +223,4 @@ class ResearchResult(BaseModel):
     funnel: Optional[Funnel] = None
     screened: List[ScreenedEntry] = Field(default_factory=list)
     model_version: Optional[str] = None  # model version reported by the API (last value seen)
+    models_tried: List[str] = Field(default_factory=list)  # model fallback: all models attempted; last = `model`

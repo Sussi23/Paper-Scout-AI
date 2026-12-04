@@ -13,3 +13,6 @@
   Cập nhật 2026-12-04: chủ repo quyết định merge `feat/screening-guards` vào `main` và deploy trước; `run_report_v2`
   sẽ được chạy trên bản đã deploy.
 - **D10.** Demo: agent và baseline dùng `gemini-3.5-flash-lite`; `gemini-3.6-flash` chỉ dùng cho 1 lần so sánh `narrow_topic`.
+- **D11.** Model dự phòng: model chính `gemini-3.5-flash-lite`, dự phòng `gemini-3.5-flash` rồi `gemini-3.1-flash-lite`
+  (`GEMINI_FALLBACK_MODELS`). Agent hết quota thì chạy lại từ đầu bằng model kế tiếp (không đổi giữa hội thoại);
+  baseline đổi model giữa các lô. Khi chạy đánh giá thì để trống `GEMINI_FALLBACK_MODELS` để giữ D10.

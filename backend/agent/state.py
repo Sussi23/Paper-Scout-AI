@@ -51,6 +51,7 @@ class RunState:
     search_totals: FilterStats = field(default_factory=FilterStats)  # funnel counters, successful searches only
     used_seeds: Set[str] = field(default_factory=set)  # seeds already expanded with find_related_papers
     model_version: Optional[str] = None  # last model version reported by the API
+    models_tried: List[str] = field(default_factory=list)  # models attempted in this run, in order
 
     # -- budget ---------------------------------------------------------------------------
     @property

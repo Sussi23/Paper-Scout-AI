@@ -106,6 +106,7 @@ def run_baseline(
     if len(queries) != BASELINE_SEARCHES:
         raise ValueError(f"baseline needs exactly {BASELINE_SEARCHES} queries")
     state = RunState(request=request, settings=settings, run_id=uuid.uuid4().hex[:12])
+    state.models_tried = [getattr(llm, "model", "") or settings.gemini_model or ""]
     log = RunLogger(state.run_id, settings.log_dir, settings.secret_values())
     log.log("run_started", None, mode="baseline", request=request.model_dump(mode="json"), queries=list(queries))
 
@@ -174,26 +175,44 @@ def _prompt(request: ResearchRequest, batch: Sequence[PaperMetadata], settings: 
 
 JSON_MODE_FALLBACK = "JSON_MODE_FALLBACK"
 RETRY_FAILED = "RETRY_FAILED"
+MODEL_FALLBACK = "MODEL_FALLBACK"
 
 
-def _ask(llm: LLMClient, prompt: str, system: str, mode: Dict[str, bool], log: RunLogger) -> LLMResponse:
+def _ask(
+    llm: LLMClient, prompt: str, system: str, mode: Dict[str, bool], log: RunLogger,
+    state: Optional[RunState] = None,
+) -> LLMResponse:
     """Structured JSON output when the client supports it, else plain text parsed by _parse_assessments.
 
     If JSON mode is rejected with HTTP 400 (LLM_ERROR), log JSON_MODE_FALLBACK once and use generate()
-    for the rest of the run (`mode` is shared by all calls of one run).
+    for the rest of the run (`mode` is shared by all calls of one run). If the model runs out of quota
+    (LLM_QUOTA) and the client has another model, log MODEL_FALLBACK and repeat this same call on it:
+    each batch is an independent call, so switching between batches is safe.
     """
     from google.genai import types  # local: only needed for message construction
 
     contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
-    if mode.get("json"):
+    while True:
         try:
-            return llm.generate_json(contents, system, RESPONSE_SCHEMA)  # type: ignore[attr-defined]
+            if mode.get("json"):
+                try:
+                    return llm.generate_json(contents, system, RESPONSE_SCHEMA)  # type: ignore[attr-defined]
+                except LLMError as exc:
+                    if exc.code != "LLM_ERROR" or exc.status != 400:
+                        raise
+                    mode["json"] = False
+                    log.guard(JSON_MODE_FALLBACK, None, message=log.redact(exc.message)[:200])
+            return llm.generate(contents, [], system)
         except LLMError as exc:
-            if exc.code != "LLM_ERROR" or exc.status != 400:
+            if exc.code != "LLM_QUOTA" or not hasattr(llm, "advance_model"):
                 raise
-            mode["json"] = False
-            log.guard(JSON_MODE_FALLBACK, None, message=log.redact(exc.message)[:200])
-    return llm.generate(contents, [], system)
+            old = getattr(llm, "model", "")
+            new = llm.advance_model(daily_quota=getattr(exc, "daily_quota", False))  # type: ignore[attr-defined]
+            if not new:
+                raise
+            log.guard(MODEL_FALLBACK, None, from_model=old, to_model=new, daily_quota=getattr(exc, "daily_quota", False))
+            if state is not None:
+                state.models_tried.append(new)
 
 
 def _store(batch: Sequence[PaperMetadata], text: str, state: RunState, log: RunLogger) -> int:
@@ -223,7 +242,7 @@ def _screen_batch(
     """
     raw_chars, parsed, retried, ok = 0, 0, 0, True
     try:
-        resp = _ask(llm, _prompt(request, batch, settings), system, mode, log)
+        resp = _ask(llm, _prompt(request, batch, settings), system, mode, log, state)
         raw_chars += len(resp.text or "")
         state.model_version = resp.model_version or state.model_version
         parsed = _store(batch, resp.text or "", state, log)
@@ -231,7 +250,7 @@ def _screen_batch(
         if missing:
             retried = len(missing)
             try:
-                resp = _ask(llm, _prompt(request, missing, settings), system, mode, log)
+                resp = _ask(llm, _prompt(request, missing, settings), system, mode, log, state)
                 raw_chars += len(resp.text or "")
                 state.model_version = resp.model_version or state.model_version
                 _store(missing, resp.text or "", state, log)
@@ -292,6 +311,7 @@ def main() -> int:
     llm = GeminiClient(
         settings.gemini_key() or "", settings.gemini_model or "", temperature=settings.gemini_temperature,
         min_interval_seconds=settings.gemini_min_interval_seconds, secrets=settings.secret_values(),
+        fallback_models=settings.gemini_fallback_models,
     )
     backend = OpenAlexClient(settings.openalex_key() or "")
     chosen = sys.argv[1].split(",") if len(sys.argv) > 1 else list(REQUESTS)
