@@ -158,6 +158,7 @@ def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime]
         funnel=build_funnel(state, ids),
         screened=build_screened(state),
         model_version=state.model_version,
+        models_tried=list(state.models_tried),
     )
 
 
@@ -171,46 +172,27 @@ def _build_defaults(settings: Settings, llm: Optional[LLMClient], backend: Optio
             temperature=settings.gemini_temperature,
             min_interval_seconds=settings.gemini_min_interval_seconds,
             secrets=settings.secret_values(),
+            fallback_models=settings.gemini_fallback_models,
         )
     if backend is None:
         backend = OpenAlexClient(settings.openalex_key() or "")
     return llm, backend
 
 
-def run_research(
-    request: ResearchRequest,
-    *,
-    llm: Optional[LLMClient] = None,
-    search_backend: Optional[SearchBackend] = None,
-    settings: Optional[Settings] = None,
-    on_event: Optional[EventCallback] = None,
-) -> ResearchResult:
-    """Run one research request end to end and return the result (never raises for tool/LLM failures)."""
-    settings = settings or load_settings(strict=False)
-    owns_backend = search_backend is None
-    llm, backend = _build_defaults(settings, llm, search_backend)
-    run_id = uuid.uuid4().hex[:12]
-    log = RunLogger(run_id, settings.log_dir, settings.secret_values(), on_event)
-    state = RunState(request=request, settings=settings, run_id=run_id)
-    registry = ToolRegistry(settings, backend)
-    model_name = getattr(llm, "model", None) or settings.gemini_model or ""
-
-    log.log("run_started", None, request=request.model_dump(mode="json"), model=model_name,
-            max_searches=settings.max_searches, max_model_steps=settings.max_model_steps)
-    criteria_text, warning = load_criteria(settings.criteria_path)
-    if warning:
-        log.guard("CRITERIA_FALLBACK", None, message=warning)
-    system_instruction = build_system_instruction(criteria_text)
-
-    current_step = {"step": 0}
-    if hasattr(llm, "set_retry_listener"):  # optional: only clients that support it (GeminiClient)
-        llm.set_retry_listener(lambda info: log.log("llm_retry", current_step["step"], **info))
-
+def _agent_loop(
+    state: RunState,
+    llm: LLMClient,
+    registry: ToolRegistry,
+    system_instruction: str,
+    log: RunLogger,
+    current_step: Dict[str, int],
+) -> Optional[LLMError]:
+    """One attempt of the agent loop on a fresh state. Returns the LLMError that stopped it, if any."""
+    settings, request = state.settings, state.request
     contents: List[types.Content] = [
         types.Content(role="user", parts=[types.Part.from_text(text=task_message(request, settings))])
     ]
     tools = registry.tools()
-
     for step in range(1, settings.max_model_steps + 1):
         current_step["step"] = step
         log.log("model_request", step, messages=len(contents))
@@ -221,7 +203,7 @@ def run_research(
             state.errors.append(message)
             state.terminated_by = "llm_error"
             log.log("model_error", step, code=exc.code, message=message)
-            break
+            return exc
         log.log(
             "model_response", step, text=resp.text,
             function_calls=[{"name": c.name, "args": dict(c.args or {})} for c in resp.function_calls],
@@ -240,7 +222,7 @@ def run_research(
                 contents.append(types.Content(role="user", parts=[types.Part.from_text(text=NUDGE_TEXT)]))
                 continue
             state.terminated_by = "model_text_stop"
-            break
+            return None
 
         response_parts: List[types.Part] = []
         for call in calls:  # parallel calls: handled in order, one response per call
@@ -250,12 +232,63 @@ def run_research(
 
         if state.finished:
             state.terminated_by = "model_finish"
-            break
+            return None
         if state.searches_remaining == 0 and not state.unscreened_ids():
             state.terminated_by = "budget"  # nothing useful left to do; skip a pointless extra model call
+            return None
+    state.terminated_by = "step_cap"
+    return None
+
+
+def run_research(
+    request: ResearchRequest,
+    *,
+    llm: Optional[LLMClient] = None,
+    search_backend: Optional[SearchBackend] = None,
+    settings: Optional[Settings] = None,
+    on_event: Optional[EventCallback] = None,
+) -> ResearchResult:
+    """Run one research request end to end and return the result (never raises for tool/LLM failures).
+
+    Model fallback: if the model runs out of quota (LLM_QUOTA) and the client supports `advance_model()`
+    with another model available, the attempt is discarded and the run restarts from scratch with the next
+    model. The model is never switched inside a conversation, so thought signatures stay valid and every
+    result comes from a single model (`models_tried` lists all models attempted, the last one produced it).
+    """
+    settings = settings or load_settings(strict=False)
+    owns_backend = search_backend is None
+    llm, backend = _build_defaults(settings, llm, search_backend)
+    run_id = uuid.uuid4().hex[:12]
+    log = RunLogger(run_id, settings.log_dir, settings.secret_values(), on_event)
+    registry = ToolRegistry(settings, backend)
+    model_name = getattr(llm, "model", None) or settings.gemini_model or ""
+
+    log.log("run_started", None, request=request.model_dump(mode="json"), model=model_name,
+            max_searches=settings.max_searches, max_model_steps=settings.max_model_steps)
+    criteria_text, warning = load_criteria(settings.criteria_path)
+    if warning:
+        log.guard("CRITERIA_FALLBACK", None, message=warning)
+    system_instruction = build_system_instruction(criteria_text)
+
+    current_step = {"step": 0}
+    if hasattr(llm, "set_retry_listener"):  # optional: only clients that support it (GeminiClient)
+        llm.set_retry_listener(lambda info: log.log("llm_retry", current_step["step"], **info))
+
+    models_tried = [model_name]
+    started_at = dt.datetime.now(dt.timezone.utc)
+    while True:
+        state = RunState(request=request, settings=settings, run_id=run_id, started_at=started_at)
+        state.models_tried = list(models_tried)
+        error = _agent_loop(state, llm, registry, system_instruction, log, current_step)
+        if error is None or error.code != "LLM_QUOTA" or not hasattr(llm, "advance_model"):
             break
-    else:
-        state.terminated_by = "step_cap"
+        next_model = llm.advance_model(daily_quota=getattr(error, "daily_quota", False))
+        if not next_model:
+            break
+        log.log("model_fallback", current_step["step"], from_model=models_tried[-1], to_model=next_model,
+                daily_quota=getattr(error, "daily_quota", False), restart=True)
+        models_tried.append(next_model)
+        model_name = next_model
 
     if hasattr(llm, "set_retry_listener"):
         llm.set_retry_listener(None)  # do not log into this run's file from a later run
@@ -263,5 +296,6 @@ def run_research(
         backend.close()
     result = build_result(state, model_name)
     log.log("run_finished", None, status=result.status, terminated_by=result.terminated_by,
-            relevant=result.label_counts.get(RelevanceLabel.RELEVANT.value, 0), searches_used=result.searches_used)
+            relevant=result.label_counts.get(RelevanceLabel.RELEVANT.value, 0), searches_used=result.searches_used,
+            model=model_name, models_tried=models_tried)
     return result

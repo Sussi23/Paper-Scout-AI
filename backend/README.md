@@ -53,7 +53,8 @@ Server vẫn khởi động được khi chưa có key (để `/health` hoạt �
 | Biến | Bắt buộc | Mặc định | Ý nghĩa |
 |---|---|---|---|
 | `GEMINI_API_KEY` | có | không | API key của Google AI Studio |
-| `GEMINI_MODEL` | có | không | Tên model Gemini (xem `scripts/list_models.py`) |
+| `GEMINI_MODEL` | có | không | Tên model Gemini chính (xem `scripts/list_models.py`) |
+| `GEMINI_FALLBACK_MODELS` | không | rỗng (tắt) | Model dự phòng, phân tách bằng dấu phẩy, dùng lần lượt khi model đang dùng hết quota (xem mục "Model dự phòng") |
 | `GEMINI_TEMPERATURE` | không | mặc định của model | Để trống trừ khi bạn đang thử nghiệm |
 | `GEMINI_MIN_INTERVAL_SECONDS` | không | `2` | Khoảng cách tối thiểu giữa các lần gọi Gemini (giúp tránh lỗi 429) |
 | `OPENALEX_API_KEY` | có | không | API key OpenAlex, gửi qua header `Authorization: Bearer` |
@@ -239,6 +240,7 @@ Vẫn chỉ thêm, không đổi trường cũ. Kết quả cũ thiếu các tr�
 | `selected[].confidence` | `"high"` / `"medium"` / `"low"` | độ chắc chắn model gán cho nhãn; thiếu hoặc sai thì code đặt `"medium"` |
 | `screened` | mảng `ScreenedEntry` | MỌI bài trong lần chạy, theo thứ tự phát hiện: `metadata` (đầy đủ, **có abstract**), `label`, `reason`, `confidence` (`null` nếu chưa sàng lọc), `found_by_step`, `found_via` (`"search"` hoặc `"related"`) |
 | `model_version` | string hoặc `null` | phiên bản model mà API báo đã thực sự trả lời (giá trị cuối cùng thấy được) |
+| `models_tried` | mảng string | các model đã thử theo thứ tự khi có model dự phòng; phần tử cuối là model tạo ra kết quả (bằng `model`) |
 | CSV: cột `Confidence` | | thêm ở cuối, sau `Relevance Reason` |
 
 So với `screened_papers` (đợt 1, không có abstract, `found_via` là chuỗi truy vấn), `screened` nặng hơn vì có abstract;
@@ -385,13 +387,28 @@ Mỗi lần chạy ghi `logs/{run_id}.jsonl`, mỗi dòng một sự kiện: `ru
 `tool_call`, `tool_result`, `guard` (từ chối do ngân sách, tool lạ, tham số sai, id bịa, kết thúc sớm, năm bị kẹp),
 `run_finished`.
 
+### Model dự phòng (`GEMINI_FALLBACK_MODELS`)
+
+Ví dụ: `GEMINI_MODEL=gemini-3.5-flash-lite` và `GEMINI_FALLBACK_MODELS=gemini-3.5-flash,gemini-3.1-flash-lite`.
+
+- Khi model đang dùng trả 429 vì hết quota **theo ngày**, client dừng ngay (không chờ thử lại); 429 theo phút thì vẫn
+  thử lại 4, 8, 16 giây như trước. Nếu vẫn hết quota, model đó bị bỏ qua một thời gian (1 giờ với quota ngày,
+  2 phút với trường hợp khác) và hệ thống chuyển sang model kế tiếp.
+- **Agent:** lần chạy dở bị bỏ và chạy lại từ đầu bằng model mới (kể cả các lượt tìm OpenAlex). Model không bao giờ bị
+  đổi giữa một hội thoại, nên thought signature luôn hợp lệ và mỗi kết quả chỉ đến từ một model.
+- **Baseline:** mỗi lô là một lời gọi độc lập nên lô bị lỗi được gọi lại ngay bằng model mới (guard `MODEL_FALLBACK`).
+- Log có sự kiện `model_fallback` (agent) hoặc guard `MODEL_FALLBACK` (baseline); kết quả có `models_tried`.
+- Nhận biết quota theo ngày dựa vào chi tiết lỗi 429 của Google (chuỗi "PerDay"); điều này chưa được kiểm chứng với
+  API thật. Nếu không nhận ra, hệ thống vẫn chuyển model sau khi thử lại hết số lần.
+- Nên để trống khi chạy đánh giá, để mọi kết quả cùng một model.
+
 ## 6. Triển khai trên Render
 
 - Lệnh build: `pip install -r backend/requirements.txt`
 - Lệnh khởi động: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
 - `PYTHON_VERSION`: đặt một bản 3.10.x (phiên bản backend này đã được kiểm tra; chưa thử trên 3.11).
 - Đường dẫn health check: `/health`
-- Biến môi trường cần khai báo trên Render: `GEMINI_API_KEY`, `GEMINI_MODEL`, `OPENALEX_API_KEY`,
+- Biến môi trường cần khai báo trên Render: `GEMINI_API_KEY`, `GEMINI_MODEL`, `OPENALEX_API_KEY`, `GEMINI_FALLBACK_MODELS` (tuỳ chọn),
   `ALLOWED_ORIGINS` (origin của frontend đã deploy, ví dụ `https://ten-trang-web.example`); tuỳ chọn:
   `GEMINI_TEMPERATURE`, `GEMINI_MIN_INTERVAL_SECONDS`, `MAX_SEARCHES`, `MAX_MODEL_STEPS`, `SEARCH_PAGE_SIZE`,
   `ABSTRACT_CHARS_FOR_MODEL`, `MAX_CONCURRENT_RUNS`, `LOG_DIR`, `RUNS_DIR`, `CRITERIA_PATH`.

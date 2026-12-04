@@ -1,7 +1,7 @@
 """Verify that a clean clone of the repository installs, passes its tests and starts without a .env file.
 
 Usage (from anywhere inside the repo, any OS):
-    python scripts/verify_clean_clone.py [--branch backend] [--min-tests 162]
+    python scripts/verify_clean_clone.py [--branch backend] [--min-tests 176]
 
 Steps: clone the branch into a temp dir OUTSIDE the repo -> create a venv -> install
 backend/requirements-dev.txt -> run pytest with every GEMINI_*/OPENALEX_* variable removed ->
@@ -33,7 +33,7 @@ CONFIG_NAMES = {
     "ALLOWED_ORIGINS", "LOG_DIR", "RUNS_DIR", "CRITERIA_PATH",
 }
 EXPECTED_MISSING = ("GEMINI_API_KEY", "GEMINI_MODEL", "OPENALEX_API_KEY")
-MIN_TESTS = 162  # tests collected by the offline suite when this was set; more is fine, fewer fails
+MIN_TESTS = 176  # tests collected by the offline suite when this was set; more is fine, fewer fails
 _OUTCOME = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)")
 
 

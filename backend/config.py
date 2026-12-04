@@ -21,6 +21,7 @@ DEFAULT_ENV_FILE = REPO_ROOT / ".env"
 ENV_NAMES = (
     "GEMINI_API_KEY",
     "GEMINI_MODEL",
+    "GEMINI_FALLBACK_MODELS",
     "GEMINI_TEMPERATURE",
     "GEMINI_MIN_INTERVAL_SECONDS",
     "OPENALEX_API_KEY",
@@ -56,6 +57,7 @@ class Settings(BaseModel):
 
     gemini_api_key: Optional[SecretStr] = None
     gemini_model: Optional[str] = None
+    gemini_fallback_models: Tuple[str, ...] = ()  # tried in order when the active model runs out of quota
     gemini_temperature: Optional[float] = None
     gemini_min_interval_seconds: float = 2.0
     openalex_api_key: Optional[SecretStr] = None
@@ -151,6 +153,9 @@ def load_settings(
     settings_kwargs = dict(
         gemini_api_key=SecretStr(values["GEMINI_API_KEY"]) if values.get("GEMINI_API_KEY") else None,
         gemini_model=values.get("GEMINI_MODEL") or None,
+        gemini_fallback_models=tuple(
+            m.strip() for m in values.get("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()
+        ),
         gemini_temperature=temperature,
         gemini_min_interval_seconds=_parse_number(
             "GEMINI_MIN_INTERVAL_SECONDS", values.get("GEMINI_MIN_INTERVAL_SECONDS"), 2.0, float, 0.0, 60.0, errors

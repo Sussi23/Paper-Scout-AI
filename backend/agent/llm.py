@@ -5,7 +5,9 @@ objects are returned untouched so thought signatures survive the round trip.
 """
 from __future__ import annotations
 
+import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence
@@ -20,16 +22,40 @@ logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS = {429, 500, 503, 504}
 MAX_BACKOFF_SECONDS = 30.0
+DAILY_QUOTA_MARKERS = ("perday", "per day", "per_day")  # Gemini 429 details name the exhausted quota
+DAILY_COOLDOWN_SECONDS = 3600.0  # a model out of daily quota is skipped for an hour, then tried again
+SHORT_COOLDOWN_SECONDS = 120.0  # still 429 after all retries, but not a daily quota
+
+
+class ModelCooldowns:
+    """Process-wide memory of models that ran out of quota (so later runs skip them for a while)."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._until: Dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def mark(self, model: str, seconds: float) -> None:
+        with self._lock:
+            self._until[model] = self._clock() + seconds
+
+    def available(self, model: str) -> bool:
+        with self._lock:
+            return self._until.get(model, 0.0) <= self._clock()
+
+
+SHARED_COOLDOWNS = ModelCooldowns()
 
 
 class LLMError(Exception):
     """Unrecoverable LLM failure. `code` is LLM_QUOTA, LLM_UNAVAILABLE or LLM_ERROR."""
 
-    def __init__(self, code: str, message: str, status: Optional[int] = None) -> None:
+    def __init__(self, code: str, message: str, status: Optional[int] = None, daily_quota: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
+        self.daily_quota = daily_quota  # True when the 429 names a per-day quota (retrying is pointless)
 
 
 @dataclass
@@ -75,7 +101,9 @@ class LLMClient(Protocol):
 
 
 class GeminiClient:
-    """Gemini via google-genai with min-interval throttling and bounded retry/backoff."""
+    """Gemini via google-genai with min-interval throttling, bounded retry/backoff and optional model
+    fallback (`fallback_models`): when the active model runs out of quota, callers can switch to the next
+    model with `advance_model()`. The client never switches on its own in the middle of a conversation."""
 
     def __init__(
         self,
@@ -89,8 +117,16 @@ class GeminiClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         secrets: Iterable[str] = (),
+        fallback_models: Sequence[str] = (),
+        cooldowns: Optional[ModelCooldowns] = None,
     ) -> None:
-        self.model = model
+        self.models: List[str] = []
+        for name in [model, *fallback_models]:
+            if name and name not in self.models:
+                self.models.append(name)
+        self._cooldowns = cooldowns or SHARED_COOLDOWNS
+        # start on the first model that is not cooling down (the primary when all are)
+        self.model = next((m for m in self.models if self._cooldowns.available(m)), self.models[0] if self.models else model)
         self._temperature = temperature
         self._min_interval = min_interval_seconds
         self._max_retries = max_retries
@@ -124,6 +160,19 @@ class GeminiClient:
 
     def _safe(self, text: str) -> str:
         return redact_secrets(text, self._secrets)[:400]
+
+    def advance_model(self, daily_quota: bool = False) -> Optional[str]:
+        """Mark the active model as out of quota and switch to the next available fallback.
+
+        Returns the new model name, or None when no other model is available (the active model is kept).
+        """
+        self._cooldowns.mark(self.model, DAILY_COOLDOWN_SECONDS if daily_quota else SHORT_COOLDOWN_SECONDS)
+        for name in self.models:
+            if name != self.model and self._cooldowns.available(name):
+                logger.warning("Gemini model %s out of quota, switching to %s", self.model, name)
+                self.model = name
+                return name
+        return None
 
     def set_retry_listener(self, listener: Optional[RetryListener]) -> None:
         """Called on every retry with {"attempt", "code", "status", "delay_s"} (None detaches it)."""
@@ -178,6 +227,9 @@ class GeminiClient:
             except errors.APIError as exc:
                 status = exc.code
                 text = self._safe(str(getattr(exc, "message", "") or exc))
+                if status == 429 and self._is_daily_quota(exc):
+                    # daily quota: waiting a few seconds cannot help, so fail fast (callers may switch model)
+                    raise LLMError("LLM_QUOTA", f"Gemini HTTP 429 (daily quota): {text}", 429, daily_quota=True) from None
                 if status in RETRYABLE_STATUS:
                     code = "LLM_QUOTA" if status == 429 else "LLM_UNAVAILABLE"
                     last = LLMError(code, f"Gemini HTTP {status}: {text}", status)
@@ -192,6 +244,16 @@ class GeminiClient:
                 self._sleep(delay)
         assert last is not None
         raise last
+
+    @staticmethod
+    def _is_daily_quota(exc: Exception) -> bool:
+        """Best effort: Gemini's 429 details usually name the quota (e.g. ...PerDay...)."""
+        try:
+            blob = json.dumps(getattr(exc, "details", None), default=str) + " " + str(getattr(exc, "message", "") or "")
+        except (TypeError, ValueError):
+            blob = str(exc)
+        blob = blob.lower()
+        return any(marker in blob for marker in DAILY_QUOTA_MARKERS)
 
     @staticmethod
     def _to_response(resp: Any, candidate: Any) -> LLMResponse:
