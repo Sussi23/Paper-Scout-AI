@@ -15,9 +15,8 @@ Nguyên tắc cốt lõi: **không bịa dữ liệu**. Tên bài, tác giả, n
 3. [Chạy thử backend trong 5 phút](#3-chạy-thử-backend-trong-5-phút)
 4. [Hợp đồng API](#4-hợp-đồng-api)
 5. [Quy tắc làm việc chung](#5-quy-tắc-làm-việc-chung)
-6. [Việc cần làm theo từng người](#6-việc-cần-làm-theo-từng-người)
-7. [Giới hạn đã biết](#7-giới-hạn-đã-biết)
-8. [Nguồn tham khảo](#8-nguồn-tham-khảo)
+6. [Giới hạn đã biết](#6-giới-hạn-đã-biết)
+7. [Nguồn tham khảo](#7-nguồn-tham-khảo)
 
 ---
 
@@ -247,75 +246,7 @@ Dành cho TV1 (nối giao diện) và TV5 (viết test). **Xin báo trước n�
 
 ---
 
-## 6. Việc cần làm theo từng người
-
-### 6.1 TV1: giao diện (thư mục `frontend/`)
-
-- [ ] Tạo giao diện Lovable gồm: form nhập yêu cầu, màn hình tiến trình Agent, bảng kết quả, nút Export CSV.
-- [ ] Bảng kết quả hiển thị: tên bài, tác giả, năm, DOI, abstract, mức độ liên quan, lý do. Có liên kết mở `source_url`.
-- [ ] Xử lý đủ các trạng thái: đang chạy, `completed`, `partial` (thông báo số bài thực tế), `error`, lỗi 422 (chỉ ra trường sai), 429, 503.
-- [ ] Hiển thị được bài thiếu abstract hoặc thiếu DOI.
-- [ ] Màn hình Agent Activity đọc từ `tool_history`.
-- [ ] Nút Export CSV gọi `GET /api/exports/{run_id}`.
-- [ ] Khi chưa có backend để gọi, dùng `demo/sample_result.json` làm dữ liệu mẫu. Khi nối thật, chạy backend ở máy (`uvicorn backend.main:app`) và trỏ giao diện vào `http://127.0.0.1:8000`.
-- [ ] Gửi URL website cho người phụ trách backend để thêm vào `ALLOWED_ORIGINS`.
-- [ ] Đưa ảnh chụp vào `demo/screenshots/`.
-
-### 6.2 TV4: tiêu chí và đánh giá (thư mục `evaluation/`)
-
-**`screening_criteria.md`: file này thay đổi hành vi Agent**
-- Agent nạp **nguyên văn** nội dung file này vào lệnh hệ thống mỗi lần chạy. Đổi file là đổi cách gắn nhãn, không cần sửa code.
-- Bốn nhãn phải viết **đúng chính tả** như sau: `Relevant`, `Possibly Relevant`, `Not Relevant`, `Insufficient Information`.
-- Nên viết ngắn (một đến hai trang), nêu rõ điều kiện cho từng nhãn, ví dụ minh họa, luật biên. Cần chốt: bài **thiếu abstract** thì gắn nhãn gì, phân biệt `Relevant` và `Possibly Relevant` thế nào, và khi người dùng nêu tiêu chí bổ sung mà bài vi phạm thì xử lý ra sao.
-- Có thể viết bằng tiếng Anh, tiếng Việt hoặc song ngữ.
-
-**`research_queries.csv`:** 5 yêu cầu thử. Gợi ý cột khớp với API để dùng trực tiếp: `id, topic, year_from, year_to, num_papers, criteria, scenario`. Năm tình huống: phổ biến, hẹp, nhiều bài gần nghĩa, giới hạn năm chặt, nhiều điều kiện bổ sung.
-
-**`evaluation_results.csv`:** gợi ý cột `run_id, query_id, paper_id, doi, title, agent_label, reference_label, match, metadata_ok, duplicate, notes`. Dùng `paper_id` (mã OpenAlex, ví dụ `W3169509062`) làm khóa đối chiếu vì nó ổn định giữa các lần chạy. Mỗi lần chạy có `GET /api/runs/{run_id}` để lấy lại kết quả.
-
-**Đối chiếu dữ liệu:** kiểm tra bài có thật, DOI, năm, tên bài khớp với nguồn. Ghi lại cả những ca Agent phân loại sai.
-
-### 6.3 TV5: tài liệu và kiểm thử (thư mục `docs/`, `tests/test_report.md`, README)
-
-**Kiểm thử chức năng.** Gợi ý cách thử từng ca khi có backend:
-
-| Ca | Cách thử | Kết quả mong đợi |
-|---|---|---|
-| TC01 | Gửi yêu cầu hợp lệ | Nhận `run_id`, Agent chạy |
-| TC02 | `topic` rỗng | 422, thông báo trường `topic` |
-| TC03 | `year_from` lớn hơn `year_to` | 422, thông báo `year_from must be <= year_to` |
-| TC04 | Chủ đề phổ biến, `num_papers` nhỏ | `status: completed` |
-| TC05 | Chủ đề hẹp, `num_papers` lớn | `status: partial`, `queries` có nhiều hơn một truy vấn |
-| TC06 | Đặt tạm `OPENALEX_API_KEY` sai trong `.env` cục bộ | `status: error`, có `errors`, không bị treo |
-| TC07 | Xem kết quả | Không có `paper_id` hay DOI trùng nhau trong `selected` |
-| TC08 | Tìm bài thiếu abstract | `abstract` là `null`, không bị điền |
-| TC09 | `GET /api/exports/{run_id}` | Tải được CSV, mở bằng Excel đúng tiếng Việt |
-| TC10 | Xem `tool_history` | Khớp với nhật ký thật trong `logs/{run_id}.jsonl` |
-
-Ghi Pass/Fail kèm ảnh chụp hoặc log vào `tests/test_report.md`. Lỗi giao diện gửi TV1, lỗi Agent hoặc backend gửi người phụ trách backend.
-
-**Tài liệu cần làm:** `docs/requirements.pdf`, `docs/architecture.png`, `docs/agent_workflow.png`, `docs/demo_script.md`, `demo/demo_video_link.md`.
-
-**README gốc cần đủ 12 mục.** Đối chiếu với file này:
-
-| # | Mục | Đã có trong file này? |
-|---|---|---|
-| 1 | Project Overview | Có phần giới thiệu ngắn |
-| 2 | Problem & Objectives | Chưa |
-| 3 | Main Features | Chưa đầy đủ |
-| 4 | AI Agent Architecture | Có sơ đồ và mô tả (mục 1) |
-| 5 | Technology Stack | Chưa (Lovable, Python, Gemini, OpenAlex, FastAPI) |
-| 6 | Project Structure | Có (mục 3) |
-| 7 | Installation & Setup | Có phần backend (mục 4), thiếu frontend |
-| 8 | How to Run | Có phần backend, thiếu frontend |
-| 9 | Demo & Example Output | Mới có file mẫu, thiếu link website và ảnh |
-| 10 | Testing & Evaluation | Chưa có kết quả đánh giá |
-| 11 | Limitations | Có (mục 8) |
-| 12 | Team Contributions & References | Chưa. Xem mục 9 về nguồn tham khảo |
-
----
-
-## 7. Giới hạn đã biết
+## 6. Giới hạn đã biết
 
 - Chất lượng nhãn là phán đoán của Gemini, **chưa có bộ đánh giá đối chiếu** (phần của TV4).
 - Quy tắc "không có abstract thì không gắn `Relevant`" hiện chỉ nằm trong lệnh hệ thống, chưa được code ép cứng.
@@ -327,7 +258,7 @@ Ghi Pass/Fail kèm ảnh chụp hoặc log vào `tests/test_report.md`. Lỗi gi
 
 ---
 
-## 8. Nguồn tham khảo
+## 7. Nguồn tham khảo
 
 - Repository tham khảo: Islam Salahuddin, *Academic Online Research Agent* (github.com/IslamSalahuddin/academic-online-research-agent). Nhóm tham khảo cách tổ chức mã theo lớp (trạng thái tách khỏi vòng lặp điều phối, tiêm phụ thuộc, pipeline xử lý metadata, xuất CSV) và cách dựng lại abstract từ `abstract_inverted_index` của OpenAlex. Nhóm **không** dùng kiến trúc BDI của repo gốc: quyết định tìm kiếm trong PaperScout do Gemini function calling thực hiện. Vòng lặp agent, tool registry, các chốt chặn, nhật ký, FastAPI và bộ kiểm thử do nhóm tự xây dựng.
 - OpenAlex API: developers.openalex.org
