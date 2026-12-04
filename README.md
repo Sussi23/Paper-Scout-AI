@@ -15,8 +15,7 @@ Nguyên tắc cốt lõi: **không bịa dữ liệu**. Tên bài, tác giả, n
 3. [Chạy thử backend trong 5 phút](#3-chạy-thử-backend-trong-5-phút)
 4. [Hợp đồng API](#4-hợp-đồng-api)
 5. [Quy tắc làm việc chung](#5-quy-tắc-làm-việc-chung)
-6. [Giới hạn đã biết](#6-giới-hạn-đã-biết)
-7. [Nguồn tham khảo](#7-nguồn-tham-khảo)
+6. [Nguồn tham khảo](#6-nguồn-tham-khảo)
 
 ---
 
@@ -246,19 +245,8 @@ Dành cho TV1 (nối giao diện) và TV5 (viết test). **Xin báo trước n�
 
 ---
 
-## 6. Giới hạn đã biết
 
-- Chất lượng nhãn là phán đoán của Gemini, **chưa có bộ đánh giá đối chiếu** (phần của TV4).
-- Quy tắc "không có abstract thì không gắn `Relevant`" hiện chỉ nằm trong lệnh hệ thống, chưa được code ép cứng.
-- Bản so sánh Agent với baseline (`scripts/baseline_script.py`) **chưa chạy thật**, nên chưa có bảng đối chứng.
-- Một lần chạy mất vài chục giây đến khoảng hai phút. Chỉ chạy một yêu cầu tại một thời điểm (các yêu cầu khác chờ tối đa 90 giây rồi nhận 429).
-- Gói miễn phí của Gemini và OpenAlex có hạn mức theo model, theo ngày. Khi gặp 429 hoặc 503, hệ thống thử lại tối đa ba lần rồi trả `status: error`.
-- Trên Render gói miễn phí, ổ đĩa là tạm thời (mất `runs/` và `logs/` khi khởi động lại), máy chủ ngủ khi nhàn rỗi nên lần gọi đầu có thể chậm.
-- Nội dung bài báo là dữ liệu không tin cậy. Lệnh hệ thống dặn Agent bỏ qua mọi chỉ dẫn nằm trong tiêu đề hoặc abstract.
-
----
-
-## 7. Nguồn tham khảo
+## 6. Nguồn tham khảo
 
 - Repository tham khảo: Islam Salahuddin, *Academic Online Research Agent* (github.com/IslamSalahuddin/academic-online-research-agent). Nhóm tham khảo cách tổ chức mã theo lớp (trạng thái tách khỏi vòng lặp điều phối, tiêm phụ thuộc, pipeline xử lý metadata, xuất CSV) và cách dựng lại abstract từ `abstract_inverted_index` của OpenAlex. Nhóm **không** dùng kiến trúc BDI của repo gốc: quyết định tìm kiếm trong PaperScout do Gemini function calling thực hiện. Vòng lặp agent, tool registry, các chốt chặn, nhật ký, FastAPI và bộ kiểm thử do nhóm tự xây dựng.
 - OpenAlex API: developers.openalex.org
