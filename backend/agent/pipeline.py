@@ -13,9 +13,10 @@ from typing import Any, Callable, Dict, List, Optional
 
 from backend.agent.budget import LLMBudget
 from backend.agent.extractor import Extractor
+from backend.agent.gaps import DISCLAIMER, MIN_GAPS, GapAnalyst
 from backend.agent.roles import RoleLLM
 from backend.agent.run_logger import RunLogger
-from backend.agent.schemas import FulltextStats, PaperCard, ResearchResult, StageInfo
+from backend.agent.schemas import FulltextStats, PaperCard, ResearchGap, ResearchResult, StageInfo
 from backend.config import Settings
 from backend.tools.fulltext import FulltextClient, PaperText, fetch_texts
 from backend.tools.rankings import load_rankings
@@ -90,6 +91,7 @@ def enrich_result(
     if result.status == "error" or not papers:
         record("fulltext", "skipped", reason="no_selected_papers")
         record("cards", "skipped", reason="no_selected_papers")
+        record("gaps", "skipped", reason="no_selected_papers")
         return _finish(result, cards, stats, stages, role_counts)
 
     # 2. full text (falls back to abstracts on any failure)
@@ -134,12 +136,34 @@ def enrich_result(
     finally:
         if llm is not None:
             llm.detach()
-    return _finish(result, cards, stats, stages, role_counts)
+
+    # 4. research gaps (role gap_analyst; GAP_MODEL, then the main model on quota)
+    gaps: List[ResearchGap] = []
+    if len(papers) < MIN_GAPS:
+        record("gaps", "skipped", reason="too_few_papers")
+    else:
+        llm = None
+        announce("gaps")
+        try:
+            llm = RoleLLM(llm_factory("gap_analyst", settings), "gap_analyst", budget, log.log, role_counts)
+            with_cards = result.model_copy(update={"cards": cards})
+            gaps = GapAnalyst(llm, log.log).propose(with_cards).gaps
+            record("gaps", "done" if len(gaps) >= MIN_GAPS else "degraded", gaps=len(gaps),
+                   model=str(getattr(llm, "model", "") or ""))
+        except Exception as exc:
+            logger.warning("Gap stage failed: %s", type(exc).__name__)
+            record("gaps", "error", error=getattr(exc, "code", type(exc).__name__))
+        finally:
+            if llm is not None:
+                llm.detach()
+    return _finish(result, cards, stats, stages, role_counts, gaps)
 
 
 def _finish(result: ResearchResult, cards: List[PaperCard], stats: Optional[FulltextStats],
-            stages: List[StageInfo], role_counts: Dict[str, int]) -> ResearchResult:
+            stages: List[StageInfo], role_counts: Dict[str, int], gaps: Optional[List[ResearchGap]] = None) -> ResearchResult:
+    gaps = gaps or []
     return result.model_copy(update={
         "cards": cards, "fulltext_stats": stats, "stages": stages,
-        "llm_calls_by_role": dict(role_counts),
+        "llm_calls_by_role": dict(role_counts), "gaps": gaps,
+        "gaps_disclaimer": DISCLAIMER.get(result.request.language, DISCLAIMER["en"]) if gaps else None,
     })

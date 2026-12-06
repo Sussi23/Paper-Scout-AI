@@ -275,6 +275,40 @@ class StageInfo(BaseModel):
     detail: Dict[str, Any] = Field(default_factory=dict)
 
 
+class GapEvidence(BaseModel):
+    """A paper found while verifying a gap. Metadata from OpenAlex; judgement/reason from the model."""
+
+    paper_id: str
+    title: str
+    year: Optional[int] = None
+    doi: Optional[str] = None
+    source_url: str
+    judgement: Literal["yes", "partly"]
+    reason: str = ""
+
+
+class GapVerification(BaseModel):
+    """Result of POST /api/runs/{run_id}/gaps/{gap_id}/verify. The verdict is computed by code."""
+
+    verdict: Literal["likely_already_studied", "partially_studied", "not_found_in_openalex"]
+    queries: List[str] = Field(default_factory=list)
+    checked: int = 0  # candidate papers judged by the model
+    counts: Dict[str, int] = Field(default_factory=dict)  # yes / partly / no
+    evidence: List[GapEvidence] = Field(default_factory=list)
+    verified_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.timezone.utc))
+
+
+class ResearchGap(BaseModel):
+    """A possible research gap proposed by the model (role gap_analyst). Speculative until verified."""
+
+    gap_id: str  # G1, G2, G3 (assigned by code)
+    title: str
+    description: str
+    based_on: List[str] = Field(default_factory=list)  # paper ids of this run only (checked by code)
+    search_queries: List[str] = Field(default_factory=list)
+    verification: Optional[GapVerification] = None
+
+
 class ResearchResult(BaseModel):
     """Final output. All metadata here was read from the registry, not from the model."""
 
@@ -304,3 +338,6 @@ class ResearchResult(BaseModel):
     fulltext_stats: Optional[FulltextStats] = None
     stages: List[StageInfo] = Field(default_factory=list)
     llm_calls_by_role: Dict[str, int] = Field(default_factory=dict)
+    gaps: List[ResearchGap] = Field(default_factory=list)
+    gaps_disclaimer: Optional[str] = None  # fixed text added by code whenever gaps are shown
+    gap_verifications_used: int = 0

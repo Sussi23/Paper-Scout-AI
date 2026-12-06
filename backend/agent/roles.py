@@ -74,3 +74,34 @@ class RoleLLM:
         if not hasattr(self._inner, "generate_json"):
             raise AttributeError("generate_json")
         return self._run(lambda: self._inner.generate_json(contents, system_instruction, response_schema))
+
+
+QUOTA_CODES = ("LLM_QUOTA", "QUOTA_EXHAUSTED")
+
+
+def generate_json_with_fallback(
+    llm: Any, prompt: str, system_instruction: str, schema: Dict[str, Any], log: Optional[LogFn] = None
+) -> Dict[str, Any]:
+    """One single-turn JSON call. On a quota error the client moves to its next model (if any) and the call
+    is repeated as a NEW conversation, so no conversation ever mixes models. Raises LLMError / ValueError."""
+    import json
+
+    from google.genai import types
+
+    contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
+    while True:
+        try:
+            resp = llm.generate_json(contents, system_instruction, schema)
+            break
+        except LLMError as exc:
+            if exc.code in QUOTA_CODES and hasattr(llm, "advance_model"):
+                nxt = llm.advance_model(daily_quota=getattr(exc, "daily_quota", False))
+                if nxt:
+                    if log is not None:
+                        log("model_fallback", None, role=getattr(llm, "role", ""), to_model=nxt)
+                    continue
+            raise
+    data = json.loads(resp.text or "")
+    if not isinstance(data, dict):
+        raise ValueError("model reply is not a JSON object")
+    return data

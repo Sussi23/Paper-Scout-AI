@@ -36,6 +36,7 @@ from backend.tools.fulltext import (
     parse_tei,
 )
 from tests.conftest import FAKE_OPENALEX_KEY, make_result, make_selected
+from tests.fakes import JsonLLM
 
 TEI = """<?xml version="1.0" encoding="UTF-8"?>
 <TEI xmlns="http://www.tei-c.org/ns/1.0">
@@ -206,37 +207,6 @@ def test_verify_quote_rejects(quote):
 
 
 # ----- extractor ----------------------------------------------------------------------------------------
-class JsonLLM:
-    """Fake client with generate_json. Script items: dict (sent as JSON), str, Exception or callable(prompt)."""
-
-    model = "fake-extract"
-
-    def __init__(self, script: List[Any], models=None) -> None:
-        self.script, self.prompts = list(script), []
-        self.models, self.advanced = list(models or ["fake-extract"]), 0
-
-    def generate_json(self, contents, system_instruction, response_schema):
-        prompt = contents[0].parts[0].text
-        self.prompts.append(prompt)
-        if not self.script:
-            raise AssertionError("JsonLLM script exhausted")
-        item = self.script.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        if callable(item):
-            item = item(prompt)
-        text = item if isinstance(item, str) else json.dumps(item)
-        return LLMResponse.from_content(types.Content(role="model", parts=[types.Part.from_text(text=text)]),
-                                        usage={"total_token_count": 1})
-
-    def advance_model(self, daily_quota=False):
-        if self.advanced + 1 < len(self.models):
-            self.advanced += 1
-            self.model = self.models[self.advanced]
-            return self.model
-        return None
-
-
 def good_card(pid: str) -> dict:
     return {
         "paper_id": pid,
@@ -293,21 +263,32 @@ def test_extractor_degrades_on_errors_and_falls_back_on_quota():
 
 
 # ----- pipeline -------------------------------------------------------------------------------------------
+GAPS_REPLY = {"gaps": [
+    {"title": "Gap one", "description": "Not tested in primary schools.", "based_on": ["W1", "W2"],
+     "search_queries": ["adaptive learning primary school", "knowledge tracing children"]},
+    {"title": "Gap two", "description": "No long-term follow-up.", "based_on": ["W1", "W404"],
+     "search_queries": ["adaptive learning longitudinal"]},
+]}
+
+
 def selected_with_abstracts(n=3, has_fulltext=None):
     return [make_selected(f"W{i}", f"Paper {i}", abstract=ABSTRACT) for i in range(1, n + 1)]
 
 
 def test_enrich_result_stages_cards_and_role_counts(settings):
     result = make_result(selected_with_abstracts(), llm_calls_by_role={"searcher": 4})
-    llm = JsonLLM([cards_for_prompt])
+    llm = JsonLLM([cards_for_prompt, GAPS_REPLY])
     events = []
     out = enrich_result(result, settings=settings, llm_factory=lambda role, s: llm,
                         stage=lambda name, status, **kw: events.append((name, status)))
-    assert [(s.name, s.status) for s in out.stages] == [("venues", "done"), ("fulltext", "skipped"), ("cards", "done")]
+    assert [(s.name, s.status) for s in out.stages] == [
+        ("venues", "done"), ("fulltext", "skipped"), ("cards", "done"), ("gaps", "done")]
     assert ("fulltext", "running") in events and ("cards", "running") in events
     assert [c.paper_id for c in out.cards] == ["W1", "W2", "W3"]
     assert out.fulltext_stats.reasons == {"disabled": 3}
-    assert out.llm_calls_by_role == {"searcher": 4, "extractor": 1}
+    assert out.llm_calls_by_role == {"searcher": 4, "extractor": 1, "gap_analyst": 1}
+    assert [g.gap_id for g in out.gaps] == ["G1", "G2"] and out.gaps[1].based_on == ["W1"]  # W404 dropped
+    assert out.gaps_disclaimer.startswith("Đây là suy đoán")
     assert out.selected == result.selected and out.status == result.status  # old fields unchanged
     assert set(load_texts(settings, result.run_id)) == {"W1", "W2", "W3"}
 
@@ -322,14 +303,16 @@ def test_enrich_result_uses_fulltext_and_degrades_when_extractor_breaks(settings
         raise RuntimeError("no model")
 
     out = enrich_result(make_result(sel), settings=on, llm_factory=broken_factory, fulltext_client=client)
-    assert [(s.name, s.status) for s in out.stages] == [("venues", "done"), ("fulltext", "done"), ("cards", "error")]
+    assert [(s.name, s.status) for s in out.stages] == [
+        ("venues", "done"), ("fulltext", "done"), ("cards", "error"), ("gaps", "skipped")]
     assert out.cards == [] and out.fulltext_stats.fetched == 1 and out.status == "completed"
     assert load_texts(on, out.run_id)["W1"].source == "fulltext"
 
 
 def test_enrich_result_skips_when_nothing_selected(settings):
     out = enrich_result(make_result([]), settings=settings, llm_factory=lambda r, s: pytest.fail("no LLM"))
-    assert [(s.name, s.status) for s in out.stages] == [("venues", "done"), ("fulltext", "skipped"), ("cards", "skipped")]
+    assert [(s.name, s.status) for s in out.stages] == [
+        ("venues", "done"), ("fulltext", "skipped"), ("cards", "skipped"), ("gaps", "skipped")]
 
 
 def test_fulltext_failure_with_key_in_url_is_redacted_everywhere(settings):
@@ -363,7 +346,7 @@ def test_job_result_has_cards_and_old_endpoint_unchanged(settings):
             kw["role_counts"]["searcher"] = 2
         return make_result(selected_with_abstracts(2), run_id=uuid.uuid4().hex[:12], request=request)
 
-    llm = JsonLLM([cards_for_prompt])
+    llm = JsonLLM([cards_for_prompt, GAPS_REPLY])
     app = create_app(settings)
     app.dependency_overrides[get_research_fn] = lambda: fake_run
     app.dependency_overrides[get_llm_factory] = lambda: (lambda role, s: llm)
@@ -382,8 +365,9 @@ def test_job_result_has_cards_and_old_endpoint_unchanged(settings):
     names = [(e["type"], e["data"].get("name"), e["data"].get("status")) for e in state["events"] if e["type"] == "stage"]
     assert ("stage", "cards", "done") in names
     saved = client.get(f"/api/runs/{state['result_run_id']}").json()
-    assert len(saved["cards"]) == 2 and saved["llm_calls_by_role"] == {"searcher": 2, "extractor": 1}
-    assert [s["name"] for s in saved["stages"]] == ["venues", "fulltext", "cards"]
+    assert len(saved["cards"]) == 2
+    assert saved["llm_calls_by_role"] == {"searcher": 2, "extractor": 1, "gap_analyst": 1}
+    assert [s["name"] for s in saved["stages"]] == ["venues", "fulltext", "cards", "gaps"]
 
     old = client.post("/api/research", json=body).json()  # old endpoint: no pipeline, no extra LLM calls
     assert old["cards"] == [] and old["stages"] == [] and llm.script == []

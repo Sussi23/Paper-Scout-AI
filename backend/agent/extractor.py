@@ -8,15 +8,13 @@ found makes the field unverified and its text is replaced by a fixed message, so
 """
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from google.genai import types
-
 from backend.agent.llm import LLMError
+from backend.agent.roles import QUOTA_CODES, generate_json_with_fallback
 from backend.agent.schemas import CardField, PaperCard, PaperMetadata
 from backend.tools.fulltext import PaperText
 
@@ -30,7 +28,6 @@ MAX_FIELD_TEXT = 400
 MAX_QUOTE_CHARS = 600
 MIN_FRAGMENT_CHARS = 8
 MAX_FRAGMENTS = 3
-QUOTA_CODES = ("LLM_QUOTA", "QUOTA_EXHAUSTED")
 
 EXTRACTOR_SYSTEM = """You read scientific papers and fill one structured card per paper.
 
@@ -158,23 +155,7 @@ class Extractor:
         self._llm, self._language, self._log = llm, language, log
 
     def _call(self, prompt: str) -> Dict[str, Any]:
-        contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
-        while True:
-            try:
-                resp = self._llm.generate_json(contents, EXTRACTOR_SYSTEM, CARD_SCHEMA)
-                break
-            except LLMError as exc:
-                if exc.code in QUOTA_CODES and hasattr(self._llm, "advance_model"):
-                    nxt = self._llm.advance_model(daily_quota=getattr(exc, "daily_quota", False))
-                    if nxt:  # a new single-turn conversation on the next model
-                        if self._log:
-                            self._log("model_fallback", None, role="extractor", to_model=nxt)
-                        continue
-                raise
-        data = json.loads(resp.text or "")
-        if not isinstance(data, dict):
-            raise ValueError("not an object")
-        return data
+        return generate_json_with_fallback(self._llm, prompt, EXTRACTOR_SYSTEM, CARD_SCHEMA, self._log)
 
     def extract(self, papers: Sequence[PaperMetadata], texts: Dict[str, PaperText]) -> ExtractionReport:
         report = ExtractionReport()

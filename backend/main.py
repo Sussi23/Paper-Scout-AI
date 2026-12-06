@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from backend.agent.budget import QuotaExhausted, shared_budget
 from backend.agent.llm import GeminiClient, LLMError
+from backend.agent.gaps import verify_gap
 from backend.agent.pipeline import enrich_result
 from backend.agent.planner import Planner, ResearchPlan, plan_to_request
 from backend.agent.roles import RoleLLM
@@ -27,10 +28,12 @@ from backend.config import ConfigError, Settings, load_settings
 from backend.jobs import FINAL, Job, JobContext, JobManager, RateLimiter, ResultCache, cache_key
 from backend.sessions import Session, SessionStore
 from backend.tools.export import export_csv
+from backend.tools.search import OpenAlexClient, SearchBackend
 
 logger = logging.getLogger(__name__)
 
 RUN_ID_PATTERN = r"^[a-f0-9]{12}$"
+GAP_ID_PATTERN = r"^G[1-9]$"
 _RUN_ID_RE = re.compile(RUN_ID_PATTERN)
 QUEUE_TIMEOUT_SECONDS = 90.0
 SSE_HEARTBEAT_SECONDS = 15.0
@@ -80,6 +83,17 @@ def get_llm_factory() -> LLMFactory:
 
 
 PipelineFn = Callable[..., ResearchResult]
+SearchFactory = Callable[[Settings], SearchBackend]
+
+
+def default_search_factory(settings: Settings) -> SearchBackend:
+    settings.require_ready()
+    return OpenAlexClient(settings.openalex_key() or "")
+
+
+def get_search_factory() -> SearchFactory:
+    """OpenAlex client for gap verification and paper chat. Tests override this with FakeOpenAlex."""
+    return default_search_factory
 
 
 def get_pipeline_fn() -> PipelineFn:
@@ -146,6 +160,15 @@ def persist_result(settings: Settings, result: ResearchResult) -> None:
         logger.exception("Could not persist run %s", result.run_id)
 
 
+def load_result(settings: Settings, run_id: str) -> Optional[ResearchResult]:
+    """The saved result of a run, or None if missing/unreadable."""
+    try:
+        path = _run_dir(settings, run_id) / "result.json"
+        return ResearchResult.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def run_exists(settings: Settings, run_id: str) -> bool:
     return bool(_RUN_ID_RE.match(run_id)) and (settings.runs_dir / run_id / "result.json").is_file()
 
@@ -205,6 +228,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.message_limiter = RateLimiter(settings.rate_limit_messages_per_hour)
     app.state.cache = ResultCache(settings.cache_ttl_hours)
     app.state.sessions = SessionStore(settings.session_ttl_minutes, persist_dir=settings.runs_dir / "sessions")
+    app.state.result_lock = threading.Lock()  # read-modify-write of saved results (gap verification)
+    app.state.gap_jobs = {}  # (run_id, gap_id) -> job_id of a verification in progress
 
     app.add_middleware(
         CORSMiddleware,
@@ -463,6 +488,77 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             _reconcile(app_, session)
             store.touch(session)
             return {"job_id": job.job_id, "status": job.status, "result_run_id": job.result_run_id}
+
+    # --- research gaps ------------------------------------------------------------------------------
+    @app.post("/api/runs/{run_id}/gaps/{gap_id}/verify")
+    def verify_gap_endpoint(
+        request: Request,
+        run_id: str = PathParam(..., pattern=RUN_ID_PATTERN),
+        gap_id: str = PathParam(..., pattern=GAP_ID_PATTERN),
+        current: Settings = Depends(get_settings),
+        llm_factory: LLMFactory = Depends(get_llm_factory),
+        search_factory: SearchFactory = Depends(get_search_factory),
+    ):
+        """Check one proposed gap against OpenAlex in the background. Returns a job (poll or stream it)."""
+        app_ = request.app
+        jobs: JobManager = app_.state.jobs
+        with app_.state.result_lock:
+            result = load_result(current, run_id)
+            if result is None:
+                return _error(404, "Run not found.", code="RUN_NOT_FOUND")
+            gap = next((g for g in result.gaps if g.gap_id == gap_id), None)
+            if gap is None:
+                return _error(404, "Gap not found in this run.", code="GAP_NOT_FOUND")
+            if gap.verification is not None:  # already verified: nothing to spend
+                job = jobs.completed(run_id, kind="gap_verify", gap_id=gap_id)
+                return {"job_id": job.job_id, "status": job.status, "result_run_id": run_id,
+                        "verification": gap.verification.model_dump(mode="json")}
+            running = app_.state.gap_jobs.get((run_id, gap_id))
+            if running and jobs.get(running) is not None and jobs.get(running).status not in FINAL:
+                return {"job_id": running, "status": jobs.get(running).status, "result_run_id": None}
+            if result.gap_verifications_used >= current.max_gap_verifications:
+                return _error(429, "The verification limit for this run is reached.", code="GAP_VERIFY_LIMIT",
+                              limit=current.max_gap_verifications)
+            limited = rate_limited(app_.state.message_limiter, request)
+            if limited is not None:
+                return limited
+            result.gap_verifications_used += 1  # counted when started, so failures cannot be retried forever
+            persist_result(current, result)
+            exclude = list(dict.fromkeys([e.metadata.paper_id for e in result.screened] + result.selected_ids))
+
+        def body(ctx: JobContext) -> Optional[str]:
+            ctx.stage("gap_verify", "running", gap_id=gap_id)
+            log = RunLogger(run_id, current.log_dir, current.secret_values(), ctx.on_run_event)
+            llm = backend = None
+            try:
+                llm = RoleLLM(llm_factory("gap_verifier", current), "gap_verifier", app_.state.budget, log.log)
+                backend = search_factory(current)
+                verification = verify_gap(gap, llm=llm, backend=backend, exclude_ids=exclude,
+                                          searches=current.gap_verify_searches, log=log.log)
+            except Exception as exc:
+                code = getattr(exc, "code", type(exc).__name__)
+                exc.public_message = f"Gap verification failed ({code}). Please try again later."  # type: ignore[attr-defined]
+                ctx.stage("gap_verify", "error", gap_id=gap_id, error=code)
+                raise
+            finally:
+                if llm is not None:
+                    llm.detach()
+                if backend is not None and hasattr(backend, "close"):
+                    backend.close()
+                app_.state.gap_jobs.pop((run_id, gap_id), None)
+            with app_.state.result_lock:
+                latest = load_result(current, run_id) or result
+                for g in latest.gaps:
+                    if g.gap_id == gap_id:
+                        g.verification = verification
+                persist_result(current, latest)
+            ctx.emit("gap_verified", {"gap_id": gap_id, **verification.model_dump(mode="json")})
+            ctx.stage("gap_verify", "done", gap_id=gap_id, verdict=verification.verdict)
+            return run_id
+
+        job = jobs.submit(body, kind="gap_verify")
+        app_.state.gap_jobs[(run_id, gap_id)] = job.job_id
+        return {"job_id": job.job_id, "status": job.status, "result_run_id": None}
 
     @app.get("/api/usage")
     def usage(request: Request) -> Dict[str, Any]:

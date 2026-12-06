@@ -126,3 +126,40 @@ class FakeLLM:
         return LLMResponse.from_content(
             content, usage={"total_token_count": 1}, finish_reason="STOP", model_version=self.model_version
         )
+
+
+# --------------------------------------------------------------------------------------------
+# JsonLLM: scripted generate_json replies (extractor, gaps, ...)
+# --------------------------------------------------------------------------------------------
+import json as _json  # noqa: E402
+
+
+class JsonLLM:
+    """Fake client with generate_json. Script items: dict (sent as JSON), str, Exception or callable(prompt)."""
+
+    model = "fake-extract"
+
+    def __init__(self, script: List[Any], models=None) -> None:
+        self.script, self.prompts = list(script), []
+        self.models, self.advanced = list(models or ["fake-extract"]), 0
+
+    def generate_json(self, contents, system_instruction, response_schema):
+        prompt = contents[0].parts[0].text
+        self.prompts.append(prompt)
+        if not self.script:
+            raise AssertionError("JsonLLM script exhausted")
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if callable(item):
+            item = item(prompt)
+        text = item if isinstance(item, str) else _json.dumps(item)
+        return LLMResponse.from_content(types.Content(role="model", parts=[types.Part.from_text(text=text)]),
+                                        usage={"total_token_count": 1})
+
+    def advance_model(self, daily_quota=False):
+        if self.advanced + 1 < len(self.models):
+            self.advanced += 1
+            self.model = self.models[self.advanced]
+            return self.model
+        return None
