@@ -29,7 +29,7 @@ Không cần chat cũng có thể chạy job: `POST /api/jobs/research` nhận �
 → `{"session_id": "a1b2c3d4e5f6"}`. Phiên hết hạn sau `SESSION_TTL_MINUTES` (mặc định 120 phút) không hoạt động.
 
 ### `POST /api/chat/sessions/{sid}/messages`
-Body: `{"text": "Tôi muốn tìm bài về ..."}` (1–2000 ký tự).
+Body: `{"text": "Tôi muốn tìm bài về ...", "skip_clarify": false}`. `text` dài 1–2000 ký tự. `skip_clarify` là tuỳ chọn, mặc định `false`.
 
 ```json
 {
@@ -46,18 +46,28 @@ Body: `{"text": "Tôi muốn tìm bài về ..."}` (1–2000 ký tự).
   - `text`: thông báo, ví dụ khi model lỗi.
 - `state` có các giá trị: `clarifying` → `plan_proposed` → `running` → `done` (hoặc `error`).
 
+**Hỏi trước khi lập kế hoạch (do code bắt buộc).** Ở tin nhắn đầu tiên của phiên, trợ lý chỉ được đề xuất kế hoạch khi yêu cầu đã rõ
+cả ba ý: vấn đề cụ thể, mục đích và bối cảnh. Nếu thiếu một ý, code từ chối kế hoạch (mã nội bộ `CLARIFY_FIRST`), và trợ lý hỏi
+**đúng một câu** (`kind: "question"`) về ý còn thiếu.
+- Không có mã lỗi HTTP nào cho trường hợp này. Frontend chỉ thấy `kind: "question"` như bình thường.
+- `skip_clarify: true` (ví dụ nút "Lập kế hoạch ngay"): trợ lý được đề xuất kế hoạch ngay ở tin nhắn đầu.
+- Sau `MAX_CLARIFY_TURNS` câu hỏi, trợ lý vẫn bị buộc phải đề xuất kế hoạch như trước.
+
 Kế hoạch (`pending_plan`) gồm các trường:
 
 | Trường | Kiểu | Ràng buộc |
 |---|---|---|
 | `research_problem` | string | 3–300 ký tự |
-| `purpose` | string | 2–200 ký tự |
+| `purpose` | enum | `find_methods`, `find_datasets`, `overview`, `compare_approaches` hoặc `other`. Giá trị lạ thành `other` |
 | `core_concepts` | string[] | 2–6 phần tử |
 | `search_angles` | string[] | 1–4 phần tử |
 | `inclusion_criteria`, `exclusion_criteria` | string[] | tối đa 10 phần tử |
 | `year_from`, `year_to` | int hoặc null | |
 | `num_papers` | int | 1–30 |
 | `language` | `"vi"` hoặc `"en"` | |
+
+Các trường dạng văn bản tự do (`research_problem`, `core_concepts`, `search_angles`, tiêu chí) được viết bằng ngôn ngữ của phiên.
+`purpose` là mã cố định, nên frontend tự dịch để hiển thị, ví dụ `find_methods` → "Tìm phương pháp".
 
 ### `POST /api/chat/sessions/{sid}/confirm`
 Body: `{"plan_version": 2, "plan_overrides": {"num_papers": 8}}`. `plan_overrides` là tuỳ chọn, dùng khi người dùng sửa kế hoạch.
@@ -139,7 +149,20 @@ Các loại event hữu ích:
   - `verified: false`: không kiểm chứng được; `text` đã bị thay bằng "Không xác định được từ nguồn".
   - `text: "not_stated"` (khi đó `verified: null`): bài không nói đến. Nên hiển thị "Không đề cập".
 
-**`fulltext_stats`**: `enabled`, `attempted`, `fetched`, `cached`, `fallback`, `reasons` (ví dụ `{"disabled": 6}`).
+**`fulltext_stats`**: `{"enabled", "attempted", "fetched", "cached", "fallback", "reasons"}`.
+- `attempted`: số lần thực sự gọi tải toàn văn.
+- `fetched`: số lần tải thành công.
+- `cached`: số bài lấy từ cache (không tốn credit).
+- `fallback`: số bài phải dùng abstract.
+- `reasons` đếm lý do dùng abstract, ví dụ `{"run_limit": 2, "credit_reserve": 1}`. Các mã:
+  - `disabled`: toàn văn đang tắt
+  - `no_fulltext`: OpenAlex không có toàn văn
+  - `run_limit`: vượt `MAX_FULLTEXT_PER_RUN`
+  - `credit_reserve`: tải thêm sẽ chạm phần credit OpenAlex để dành
+  - `daily_limit`: vượt `FULLTEXT_DAILY_LIMIT`
+  - lỗi tải: `not_found`, `auth`, `rate_limited`, `timeout`, `network`, `http_<mã>`, `parse_error`, `empty`, `too_large`, `invalid_id`, `internal_error`
+
+Bài được chọn để tải toàn văn theo thứ tự: nhãn (`relevant` trước), độ tin cậy, rồi thứ tự tìm thấy.
 
 **`stages`**: `[{"name": "cards", "status": "done", "detail": {...}}, ...]`. Khi một stage là `degraded` hoặc `error`, kết quả vẫn dùng được, chỉ thiếu phần của stage đó.
 
@@ -150,6 +173,10 @@ Các loại event hữu ích:
 - **`gap_verifications_used`**: số lượt kiểm chứng đã dùng cho lần chạy này.
 
 CSV export có thêm cột cuối `Paper Type`.
+
+**Ngắt khi sàng lọc bị từ chối:** nếu model gửi kết quả sàng lọc không hợp lệ (bị từ chối, 0 bài được nhận) 2 lần liên tiếp, lần chạy
+dừng ngay, không gọi model thêm. Khi đó `terminated_by` là `"screening_rejected"`, `errors` có thông báo bắt đầu bằng `SCREENING_REJECTED`,
+và `status` là `partial` (nếu đã có bài) hoặc `error`.
 
 ## 5. Kiểm chứng khoảng trống: `POST /api/runs/{run_id}/gaps/{gap_id}/verify`
 Không cần body. → `{"job_id": "...", "status": "queued", "result_run_id": null}`. Theo dõi job như mục 3.
@@ -200,8 +227,18 @@ Body: `{"question": "Kết quả chính là gì?", "session_id": "a1b2c3d4e5f6"}
 
 ## 7. Endpoint khác
 - `GET /health`: có thêm khối `features` gồm `fulltext_enabled`, `rankings_loaded`, `models_by_role`, `max_gap_verifications` và `max_paper_questions`. Dùng để ẩn hoặc hiện các tính năng.
-- `GET /api/usage`: số lời gọi model hôm nay theo model và theo role, kèm thời điểm reset.
+- `GET /api/usage`: số lời gọi model hôm nay theo model và theo role, kèm thời điểm reset. Có thêm hai khối:
+  ```json
+  "openalex_credits": {"day_utc": "2026-12-06", "resets_at": "2026-12-07T00:00:00+00:00",
+    "daily_credits": 10000, "reserve_credits": 4000, "spent": 330, "remaining": 9670,
+    "available_for_fulltext": 5670, "by_kind": {"search": {"requests": 3, "credits": 30}, "content": {"requests": 3, "credits": 300}},
+    "costs": {"singleton": 0, "list": 1, "search": 10, "content": 100}, "scope": "this server process only"},
+  "fulltext": {"enabled": false, "downloads_today": 0, "daily_limit": 50, "max_per_run": 5}
+  ```
+  - Số credit do server tự đếm, chỉ trong process đang chạy, và về 0 khi server khởi động lại. Số liệu thật của tài khoản có thể cao hơn.
+  - Không có key hay bất kỳ phần nào của key.
 
 ## 8. Lưu ý
 - Server trên Render có thể khởi động lại. Khi đó job, phiên chat và lịch sử hỏi đáp trong bộ nhớ bị mất: API trả `JOB_NOT_FOUND` hoặc `SESSION_NOT_FOUND`, và frontend nên mời người dùng bắt đầu lại.
 - Mặc định toàn văn bị tắt (`fulltext_enabled: false`), nên thẻ tóm tắt được làm từ abstract.
+- Khi bật toàn văn, tìm kiếm không bao giờ bị chặn vì credit. Chỉ việc tải toàn văn bị bỏ qua khi credit còn lại sắp chạm mức dự trữ.
