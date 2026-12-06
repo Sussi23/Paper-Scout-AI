@@ -142,7 +142,9 @@ def verify(branch: str, min_tests: int) -> int:
             data = json.loads(health[1])
             check(data.get("gemini_key_configured") is False and data.get("openalex_key_configured") is False,
                   "/health reports both keys as not configured", failures, health[1])
-            check(set(data) == {"status", "model", "gemini_key_configured", "openalex_key_configured"},
+            check(set(data) == {"status", "model", "gemini_key_configured", "openalex_key_configured", "features"}
+                  and set(data.get("features") or {}) == {"fulltext_enabled", "rankings_loaded", "models_by_role",
+                                                         "max_gap_verifications", "max_paper_questions"},
                   "/health exposes only the documented fields", failures, health[1])
             status, _ = http("GET", base + "/docs")
             check(status == 200, "/docs returns 200", failures)
