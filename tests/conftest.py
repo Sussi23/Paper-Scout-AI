@@ -95,3 +95,39 @@ def settings(tmp_path):
         criteria_path=tmp_path / "no_such_criteria.md",
         scimago_path=tmp_path / "no_such_scimago.csv",
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_network(request, monkeypatch):
+    """Offline guarantee: any real socket connection fails the test (tests marked `live` are exempt)."""
+    if request.node.get_closest_marker("live"):
+        return
+    import socket
+
+    real_connect, real_create = socket.socket.connect, socket.create_connection
+    loopback = ("127.0.0.1", "::1", "localhost")
+
+    def _is_local(address) -> bool:
+        return isinstance(address, tuple) and str(address[0]) in loopback
+
+    def guarded_connect(self, address, *args, **kwargs):
+        if not _is_local(address):  # asyncio on Windows uses a loopback socketpair: that stays allowed
+            raise AssertionError(f"Network access attempted in an offline test: {address!r}")
+        return real_connect(self, address, *args, **kwargs)
+
+    def guarded_create(address, *args, **kwargs):
+        if not _is_local(address):
+            raise AssertionError(f"Network access attempted in an offline test: {address!r}")
+        return real_create(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket, "create_connection", guarded_create)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_fulltext_state(monkeypatch):
+    """Process-wide full-text cache and daily counter start empty in every test."""
+    from backend.tools import fulltext
+
+    monkeypatch.setattr(fulltext, "SHARED_CACHE", fulltext.FulltextCache())
+    monkeypatch.setattr(fulltext, "SHARED_DAILY", fulltext.DailyCounter())

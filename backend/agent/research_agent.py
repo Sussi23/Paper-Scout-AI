@@ -329,6 +329,7 @@ def run_research(
         backend.close()
     rankings = load_rankings(settings.scimago_path)
     result = build_result(state, model_name, rankings=rankings)
+    result.llm_calls_by_role = dict(role_counts)
     log.log("run_finished", None, status=result.status, terminated_by=result.terminated_by,
             relevant=result.label_counts.get(RelevanceLabel.RELEVANT.value, 0), searches_used=result.searches_used,
             model=model_name, models_tried=models_tried)

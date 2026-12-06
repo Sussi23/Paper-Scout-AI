@@ -233,6 +233,48 @@ class ResultGroups(BaseModel):
     by_quartile: Dict[str, List[str]] = Field(default_factory=dict)  # Q1..Q4 or "Unranked"
 
 
+class CardField(BaseModel):
+    """One field of a paper card. `verified` is set by code: True when evidence_quote was found in the source
+    text, False when it was not (text then replaced by a fixed message), None for "not_stated"."""
+
+    text: str
+    evidence_quote: Optional[str] = None
+    verified: Optional[bool] = None
+
+
+class PaperCard(BaseModel):
+    """Structured summary of one selected paper (role extractor), checked against its source text by code."""
+
+    paper_id: str
+    source: Literal["fulltext", "abstract", "none"]
+    problem: CardField
+    technique: CardField
+    results: CardField
+    compared_against: CardField
+    data: CardField
+    limitations: CardField
+    fallback_reason: Optional[str] = None  # why full text was not used (disabled, no_fulltext, run_limit, ...)
+
+
+class FulltextStats(BaseModel):
+    """Full-text fetching for one run (code only)."""
+
+    enabled: bool = False
+    attempted: int = 0  # downloads tried (each one is billed by OpenAlex)
+    fetched: int = 0  # downloads that produced usable text
+    cached: int = 0  # served from the in-memory cache, no download
+    fallback: int = 0  # papers that used the abstract (or nothing) instead
+    reasons: Dict[str, int] = Field(default_factory=dict)  # fallback reason -> count
+
+
+class StageInfo(BaseModel):
+    """One post-research pipeline stage. A failing stage degrades the result, it never fails it."""
+
+    name: str
+    status: Literal["done", "skipped", "degraded", "error"]
+    detail: Dict[str, Any] = Field(default_factory=dict)
+
+
 class ResearchResult(BaseModel):
     """Final output. All metadata here was read from the registry, not from the model."""
 
@@ -258,3 +300,7 @@ class ResearchResult(BaseModel):
     model_version: Optional[str] = None  # model version reported by the API (last value seen)
     models_tried: List[str] = Field(default_factory=list)  # model fallback: all models attempted; last = `model`
     groups: Optional[ResultGroups] = None
+    cards: List[PaperCard] = Field(default_factory=list)  # empty unless the chat/job pipeline ran
+    fulltext_stats: Optional[FulltextStats] = None
+    stages: List[StageInfo] = Field(default_factory=list)
+    llm_calls_by_role: Dict[str, int] = Field(default_factory=dict)

@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from backend.agent.budget import QuotaExhausted, shared_budget
 from backend.agent.llm import GeminiClient, LLMError
+from backend.agent.pipeline import enrich_result
 from backend.agent.planner import Planner, ResearchPlan, plan_to_request
 from backend.agent.roles import RoleLLM
 from backend.agent.run_logger import RunLogger
@@ -51,19 +52,39 @@ def get_research_fn() -> ResearchFn:
 LLMFactory = Callable[[str, Settings], Any]
 
 
+def role_models(role: str, settings: Settings) -> List[str]:
+    """Model chain for a role: its own model (EXTRACT_MODEL / GAP_MODEL) first, then GEMINI_MODEL and the
+    fallbacks. A role switches model only between conversations, never inside one."""
+    own = {"extractor": settings.extract_model, "gap_analyst": settings.gap_model}.get(role)
+    chain: List[str] = []
+    for model in (own, settings.gemini_model, *settings.gemini_fallback_models):
+        if model and model not in chain:
+            chain.append(model)
+    return chain
+
+
 def default_llm_factory(role: str, settings: Settings) -> Any:
-    """A Gemini client for one role (main model + fallbacks). Each role gets its own conversation."""
+    """A Gemini client for one role (role model, main model, fallbacks). Each role gets its own conversation."""
     settings.require_ready()
+    chain = role_models(role, settings)
     return GeminiClient(
-        settings.gemini_key() or "", settings.gemini_model or "", temperature=settings.gemini_temperature,
+        settings.gemini_key() or "", chain[0], temperature=settings.gemini_temperature,
         min_interval_seconds=settings.gemini_min_interval_seconds, secrets=settings.secret_values(),
-        fallback_models=settings.gemini_fallback_models,
+        fallback_models=tuple(chain[1:]),
     )
 
 
 def get_llm_factory() -> LLMFactory:
     """Builds the LLM client for a role. Tests override this with fakes."""
     return default_llm_factory
+
+
+PipelineFn = Callable[..., ResearchResult]
+
+
+def get_pipeline_fn() -> PipelineFn:
+    """Post-research stages (venues, full text, cards) for job/chat runs. Tests override this."""
+    return enrich_result
 
 
 class MessageBody(BaseModel):
@@ -132,8 +153,9 @@ def run_exists(settings: Settings, run_id: str) -> bool:
 def start_research_job(
     app: FastAPI, request_model: ResearchRequest, run_fn: ResearchFn, settings: Settings,
     cache_payload: Dict[str, Any], kind: str = "research", after_run: Optional[Callable[[ResearchResult, JobContext], None]] = None,
+    pipeline_fn: Optional[PipelineFn] = None, llm_factory: Optional[LLMFactory] = None,
 ) -> Job:
-    """Start (or reuse from cache) a background research job."""
+    """Start (or reuse from cache) a background research job; then run the post-research pipeline."""
     state = app.state
     key = cache_key(cache_payload, settings.gemini_model or "")
     cached = state.cache.get(key)
@@ -142,13 +164,23 @@ def start_research_job(
 
     def body(ctx: JobContext) -> Optional[str]:
         ctx.stage("research", "running")
+        role_counts: Dict[str, int] = {}
         try:
-            result = run_fn(request_model, settings=settings, on_event=ctx.on_run_event, budget=state.budget)
+            result = run_fn(request_model, settings=settings, on_event=ctx.on_run_event, budget=state.budget,
+                            role_counts=role_counts)
         except ConfigError as exc:
             exc.public_message = f"Server configuration incomplete: {exc}"  # type: ignore[attr-defined]
             ctx.stage("research", "error", error="config")
             raise
         ctx.stage("research", "done", result_status=result.status)
+        if pipeline_fn is not None and llm_factory is not None:
+            try:
+                result = pipeline_fn(result, settings=settings, llm_factory=llm_factory, budget=state.budget,
+                                     stage=ctx.stage, on_event=ctx.on_run_event,
+                                     role_counts={**result.llm_calls_by_role, **role_counts})
+            except Exception:  # the pipeline degrades, it never fails the job
+                logger.exception("Post-research pipeline failed for run %s", result.run_id)
+                ctx.stage("pipeline", "error")
         if after_run is not None:
             after_run(result, ctx)
         persist_result(settings, result)
@@ -241,12 +273,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         request: Request,
         current: Settings = Depends(get_settings),
         run_fn: ResearchFn = Depends(get_research_fn),
+        pipeline_fn: PipelineFn = Depends(get_pipeline_fn),
+        llm_factory: LLMFactory = Depends(get_llm_factory),
     ):
-        """Async variant of POST /api/research: returns a job id at once (poll or stream its events)."""
+        """Async variant of POST /api/research: returns a job id at once (poll or stream its events).
+        Also runs the post-research pipeline (venues, full text, paper cards)."""
         limited = rate_limited(request.app.state.research_limiter, request)
         if limited is not None:
             return limited
-        job = start_research_job(request.app, body, run_fn, current, {"request": body.model_dump(mode="json")})
+        job = start_research_job(request.app, body, run_fn, current, {"request": body.model_dump(mode="json")},
+                                 pipeline_fn=pipeline_fn, llm_factory=llm_factory)
         return {"job_id": job.job_id, "status": job.status, "result_run_id": job.result_run_id}
 
     @app.get("/api/jobs/{job_id}")
@@ -390,6 +426,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         session_id: str = PathParam(..., pattern=RUN_ID_PATTERN),
         current: Settings = Depends(get_settings),
         run_fn: ResearchFn = Depends(get_research_fn),
+        pipeline_fn: PipelineFn = Depends(get_pipeline_fn),
+        llm_factory: LLMFactory = Depends(get_llm_factory),
     ):
         store: SessionStore = request.app.state.sessions
         with store.lock():
@@ -418,7 +456,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     store.save(session)
 
             job = start_research_job(app_, plan_to_request(plan), run_fn, current,
-                                     {"plan": plan.model_dump(mode="json")}, kind="chat_research", after_run=after_run)
+                                     {"plan": plan.model_dump(mode="json")}, kind="chat_research", after_run=after_run,
+                                     pipeline_fn=pipeline_fn, llm_factory=llm_factory)
             session.pending_plan, session.state, session.job_id = plan.model_dump(mode="json"), "running", job.job_id
             session.add("assistant", "status", {"job_id": job.job_id, "message": "research_started"})
             _reconcile(app_, session)
