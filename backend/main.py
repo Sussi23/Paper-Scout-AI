@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, Path as PathParam, Query, Request
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -15,6 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
+from backend.agent.assistant_chat import CHAT_KINDS, REPLY_KIND, USER_KIND, AssistantChat
 from backend.agent.budget import QuotaExhausted, shared_budget
 from backend.agent.llm import GeminiClient, LLMError
 from backend.agent.gaps import verify_gap
@@ -109,6 +110,7 @@ def get_pipeline_fn() -> PipelineFn:
 class MessageBody(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     skip_clarify: bool = False  # user explicitly wants a plan now (no clarifying question on the first turn)
+    mode: Literal["plan", "chat"] = "plan"  # plan: the planner; chat: free chat that never touches the plan
 
     @field_validator("text", mode="before")
     @classmethod
@@ -433,14 +435,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             session, missing = _session_or_404(request, session_id)
             if missing:
                 return missing
-            if session.state == "running":
+            if session.state == "running" and body.mode == "plan":
                 return _error(409, "Research is running for this session; wait for it to finish.", code="SESSION_BUSY")
             limited = rate_limited(request.app.state.message_limiter, request)
             if limited is not None:
                 return limited
             history = list(session.messages)
             current_plan, clarify_turns = session.pending_plan, session.clarify_turns
+            run_id = session.run_id
         log = RunLogger(f"chat_{session_id}", current.log_dir, current.secret_values())
+        if body.mode == "chat":
+            return _chat_turn(request, session, body.text, history, current_plan, run_id, current, llm_factory, log)
+        history = [m for m in history if m.get("kind") not in CHAT_KINDS]  # the planner never sees free chat
         try:
             llm = RoleLLM(llm_factory("planner", current), "planner", request.app.state.budget, log.log)
         except ConfigError as exc:
@@ -470,6 +476,36 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 session.state = "plan_proposed" if session.pending_plan else "clarifying"
                 message = session.add("assistant", "text", reply.content)
             log.log("planner_reply", None, kind=reply.kind, error_code=reply.error_code, plan_version=session.plan_version)
+            store.touch(session)
+            return {"assistant_message": message, "state": session.state, "pending_plan": session.pending_plan,
+                    "plan_version": session.plan_version or None}
+
+    def _chat_turn(request: Request, session: Session, text: str, history: List[Dict[str, Any]],
+                   current_plan: Optional[Dict[str, Any]], run_id: Optional[str], current: Settings,
+                   llm_factory: LLMFactory, log: RunLogger):
+        """Chat mode: one free answer (role "assistant"). Session state, plan and clarify count stay as they are."""
+        papers: List[Dict[str, Any]] = []
+        result = load_result(current, run_id) if run_id else None
+        if result is not None:
+            papers = [{"title": s.metadata.title, "year": s.metadata.year} for s in result.selected]
+        try:
+            llm = RoleLLM(llm_factory("assistant", current), "assistant", request.app.state.budget, log.log)
+        except ConfigError as exc:
+            return _error(503, f"Server configuration incomplete: {exc}", code="CONFIG_INCOMPLETE")
+        try:
+            answer = AssistantChat(llm, log.log).reply(history, text, papers=papers, plan=current_plan)
+        except QuotaExhausted as exc:
+            return quota_response(exc)
+        except LLMError as exc:
+            log.log("assistant_error", None, code=exc.code)
+            return _error(503, "The language model is unavailable right now. Please try again shortly.", code="LLM_UNAVAILABLE")
+        finally:
+            llm.detach()
+        store: SessionStore = request.app.state.sessions
+        with store.lock():
+            session.add("user", USER_KIND, text)
+            message = session.add("assistant", REPLY_KIND, answer)
+            log.log("assistant_reply", None, chars=len(answer))
             store.touch(session)
             return {"assistant_message": message, "state": session.state, "pending_plan": session.pending_plan,
                     "plan_version": session.plan_version or None}

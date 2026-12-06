@@ -371,3 +371,23 @@ def test_job_result_has_cards_and_old_endpoint_unchanged(settings):
 
     old = client.post("/api/research", json=body).json()  # old endpoint: no pipeline, no extra LLM calls
     assert old["cards"] == [] and old["stages"] == [] and llm.script == []
+
+
+@pytest.mark.parametrize("num_papers, ceiling, fetched", [(2, 30, 2), (4, 30, 4), (4, 3, 3)])
+def test_fulltext_reads_as_many_papers_as_requested(settings, num_papers, ceiling, fetched):
+    """Full text is read for num_papers papers (so cards and gaps rest on all of them), capped by the ceiling."""
+    from backend.agent.schemas import ResearchRequest
+    sel = []
+    for i in range(1, 5):
+        s = make_selected(f"W{i}", f"P{i}", abstract=ABSTRACT)
+        sel.append(s.model_copy(update={"metadata": s.metadata.model_copy(update={"has_fulltext": True})}))
+    on = settings.model_copy(update={"fulltext_enabled": True, "max_fulltext_per_run": ceiling})
+    client = _client(lambda r: httpx.Response(200, content=TEI.encode()))
+    result = make_result(sel, request=ResearchRequest(topic="test topic", num_papers=num_papers))
+
+    def no_llm(role, s):
+        raise RuntimeError("no model")
+
+    out = enrich_result(result, settings=on, llm_factory=no_llm, fulltext_client=client)
+    assert out.fulltext_stats.fetched == fetched
+    assert out.fulltext_stats.reasons.get("run_limit", 0) == 4 - fetched

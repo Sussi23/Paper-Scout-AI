@@ -98,7 +98,7 @@ class Settings(BaseModel):
     extract_model: Optional[str] = None  # None = use gemini_model
     gap_model: Optional[str] = None  # None = use gemini_model
     fulltext_enabled: bool = False
-    max_fulltext_per_run: int = 5
+    max_fulltext_per_run: int = 30
     fulltext_daily_limit: int = 50
     fulltext_chars_per_paper: int = 12000
     max_gap_verifications: int = 3
@@ -254,7 +254,7 @@ def load_settings(
         extract_model=values.get("EXTRACT_MODEL") or None,
         gap_model=values.get("GAP_MODEL") or None,
         fulltext_enabled=_parse_bool("FULLTEXT_ENABLED", values.get("FULLTEXT_ENABLED"), False, errors),
-        max_fulltext_per_run=_parse_number("MAX_FULLTEXT_PER_RUN", values.get("MAX_FULLTEXT_PER_RUN"), 5, int, 0, 30, errors),
+        max_fulltext_per_run=_parse_number("MAX_FULLTEXT_PER_RUN", values.get("MAX_FULLTEXT_PER_RUN"), 30, int, 0, 30, errors),
         fulltext_daily_limit=_parse_number(
             "FULLTEXT_DAILY_LIMIT", values.get("FULLTEXT_DAILY_LIMIT"), 50, int, 0, 100000, errors
         ),

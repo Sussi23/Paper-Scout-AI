@@ -138,7 +138,7 @@ def test_usage_endpoint_shows_credits_without_key(settings):
     body = resp.json()
     assert body["openalex_credits"]["spent"] == 10 and body["openalex_credits"]["reserve_credits"] == 4000
     assert body["openalex_credits"]["available_for_fulltext"] == 5990
-    assert body["fulltext"] == {"enabled": False, "downloads_today": 0, "daily_limit": 50, "max_per_run": 5}
+    assert body["fulltext"] == {"enabled": False, "downloads_today": 0, "daily_limit": 50, "max_per_run": 30}
     for secret in (FAKE_OPENALEX_KEY, FAKE_GEMINI_KEY):
         assert secret not in resp.text and secret[:4] not in resp.text and secret[-4:] not in resp.text
     assert "api_key" not in resp.text

@@ -1,6 +1,6 @@
 """Role wrapper for LLM clients: every call goes through the daily budget and is logged by role.
 
-Roles: planner, searcher, extractor, gap_analyst, gap_verifier, paper_chat. Each role runs its own
+Roles: planner, assistant, searcher, extractor, gap_analyst, gap_verifier, paper_chat. Each role runs its own
 conversation, so different roles may use different models; a model is never switched inside one.
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 from backend.agent.budget import LLMBudget
 from backend.agent.llm import LLMError, LLMResponse
 
-ROLES = ("planner", "searcher", "extractor", "gap_analyst", "gap_verifier", "paper_chat")
+ROLES = ("planner", "assistant", "searcher", "extractor", "gap_analyst", "gap_verifier", "paper_chat")
 LogFn = Callable[..., Any]  # e.g. RunLogger.log(event, step, **data)
 
 

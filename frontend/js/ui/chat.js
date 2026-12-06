@@ -72,6 +72,10 @@ function renderMessage(m, ctx) {
       return statusLine(m.content);
     case "result_summary":
       return summaryCard(m.content || {});
+    case "chat_reply":
+      return h("div", { class: "msg" },
+        h("span", { class: "tag", style: "align-self: flex-start" }, t("chat.modeChat")),
+        h("div", { class: "bubble bubble-assistant" }, markdown(typeof m.content === "string" ? m.content : "")));
     case "error":
       return h("div", { class: "msg", role: "alert" },
         h("div", { class: "bubble bubble-error" },
@@ -92,7 +96,15 @@ export function mountChat(root) {
   const meta = h("div", { class: "composer-meta", "aria-live": "polite" });
   const label = h("label", { for: "chat-input", class: "sr-only" });
   const heading = h("h2", { id: "chat-heading", class: "sr-only" });
-  const form = h("form", { class: "composer" }, label, h("div", { class: "composer-row" }, input, sendBtn), meta);
+  const modeLabel = h("label", { for: "chat-mode", class: "composer-mode-label" });
+  const modeSelect = h("select", { id: "chat-mode", class: "composer-mode" });
+  modeSelect.addEventListener("change", () => {
+    state.chatMode = modeSelect.value === "chat" ? "chat" : "plan";
+    renderComposer();
+    input.focus();
+  });
+  const tools = h("div", { class: "composer-tools" }, h("div", { class: "composer-mode-wrap" }, modeLabel, modeSelect), meta);
+  const form = h("form", { class: "composer" }, label, h("div", { class: "composer-row" }, input, sendBtn), tools);
   root.append(heading, list, form);
 
   const autosize = () => {
@@ -111,7 +123,7 @@ export function mountChat(root) {
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const text = input.value;
-    if (!text.trim() || state.busy || state.sessionState === "running") return;
+    if (!text.trim() || state.busy || (state.sessionState === "running" && state.chatMode !== "chat")) return;
     input.value = "";
     autosize();
     await sendMessage(text);
@@ -122,10 +134,17 @@ export function mountChat(root) {
   let lastBusy = false;
 
   function renderComposer() {
-    const locked = state.busy || state.sessionState === "running";
+    const chat = state.chatMode === "chat";
+    const locked = state.busy || (state.sessionState === "running" && !chat); // chat stays open while research runs
     input.disabled = locked;
     sendBtn.disabled = locked;
-    input.placeholder = locked ? t("chat.placeholderBusy") : t("chat.placeholder");
+    modeSelect.disabled = state.busy;
+    input.placeholder = locked ? t("chat.placeholderBusy") : chat ? t("chat.placeholderChat") : t("chat.placeholder");
+    modeLabel.textContent = t("chat.mode");
+    clear(modeSelect).append(
+      h("option", { value: "plan" }, t("chat.modePlan")),
+      h("option", { value: "chat" }, t("chat.modeChat")));
+    modeSelect.value = state.chatMode;
     label.textContent = t("chat.inputLabel");
     heading.textContent = t("chat.region");
     clear(sendBtn).append(icon("send", 16), h("span", null, t("chat.send")));

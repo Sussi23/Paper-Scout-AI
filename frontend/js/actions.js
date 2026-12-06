@@ -86,11 +86,12 @@ export async function refreshUsage() {
 }
 
 // ---------------------------------------------------------------- chat
-export async function sendMessage(text, { skipClarify = false } = {}) {
+export async function sendMessage(text, { skipClarify = false, mode = state.chatMode } = {}) {
   const body = String(text || "").trim();
-  if (!body || state.busy || state.sessionState === "running") return false;
+  const chat = mode === "chat";
+  if (!body || state.busy || (state.sessionState === "running" && !chat)) return false;
   state.busy = true;
-  const userMsg = { role: "user", kind: "text", content: body, created_at: nowIso(), local: true };
+  const userMsg = { role: "user", kind: chat ? "chat" : "text", content: body, created_at: nowIso(), local: true };
   state.messages.push(userMsg);
   emit("chat");
   try {
@@ -99,14 +100,16 @@ export async function sendMessage(text, { skipClarify = false } = {}) {
       state.sessionId = created.session_id;
       saveIds();
     }
-    const res = await api.postMessage(state.sessionId, body, skipClarify);
+    const res = await api.postMessage(state.sessionId, body, skipClarify, mode);
     userMsg.local = false;
     state.messages.push(res.assistant_message);
     state.sessionState = res.state;
     state.pendingPlan = res.pending_plan;
     state.planVersion = res.plan_version;
-    state.planEditing = false;
-    state.planErrors = [];
+    if (!chat) { // a chat answer leaves an open plan editor as it is
+      state.planEditing = false;
+      state.planErrors = [];
+    }
   } catch (err) {
     userMsg.failed = true;
     if (isCode(err, "SESSION_NOT_FOUND")) {
@@ -114,7 +117,7 @@ export async function sendMessage(text, { skipClarify = false } = {}) {
     } else {
       pushError(err, () => {
         state.messages = state.messages.filter((m) => m !== userMsg && m.content?.retryFor !== userMsg);
-        sendMessage(body, { skipClarify });
+        sendMessage(body, { skipClarify, mode });
       });
       state.messages[state.messages.length - 1].content.retryFor = userMsg;
     }
@@ -128,8 +131,8 @@ export async function sendMessage(text, { skipClarify = false } = {}) {
 
 /** "Cứ tìm luôn": resend the last user message with skip_clarify=true. */
 export function skipClarify() {
-  const last = [...state.messages].reverse().find((m) => m.role === "user" && !m.failed);
-  if (last) sendMessage(last.content, { skipClarify: true });
+  const last = [...state.messages].reverse().find((m) => m.role === "user" && m.kind !== "chat" && !m.failed);
+  if (last) sendMessage(last.content, { skipClarify: true, mode: "plan" });
 }
 
 function applySession(s) {

@@ -51,6 +51,7 @@ cả ba ý: vấn đề cụ thể, mục đích và bối cảnh. Nếu thiếu
 **đúng một câu** (`kind: "question"`) về ý còn thiếu.
 - Không có mã lỗi HTTP nào cho trường hợp này. Frontend chỉ thấy `kind: "question"` như bình thường.
 - `skip_clarify: true` (ví dụ nút "Lập kế hoạch ngay"): trợ lý được đề xuất kế hoạch ngay ở tin nhắn đầu.
+- `mode` (tuỳ chọn, mặc định `"plan"`): `"plan"` gửi tới trợ lý lập kế hoạch như trên; `"chat"` là trò chuyện tự do (hỏi định nghĩa, giải thích, hỏi về các bài đã tìm) với vai trò `assistant`. Ở chế độ `chat`, câu trả lời có `kind: "chat_reply"` (tin của người dùng là `kind: "chat"`), không đổi `state`, kế hoạch hay số lượt hỏi lại, và được phép gửi cả khi đang chạy nghiên cứu. Trợ lý lập kế hoạch không nhìn thấy các tin `chat`.
 - Sau `MAX_CLARIFY_TURNS` câu hỏi, trợ lý vẫn bị buộc phải đề xuất kế hoạch như trước.
 
 Kế hoạch (`pending_plan`) gồm các trường:

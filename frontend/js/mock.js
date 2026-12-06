@@ -328,6 +328,16 @@ export async function handle(method, path, body) {
     if (method === "POST" && m[2] === "/messages") {
       const text = String(body?.text || "").trim();
       if (!text || text.length > 2000) throw new ApiError({ status: 422, code: "INVALID_REQUEST" });
+      if (body?.mode === "chat") { // free chat: never touches the plan or the session state
+        s.messages.push({ role: "user", kind: "chat", content: text, created_at: now() });
+        const reply = getLang() === "en"
+          ? `(Demo) This is a sample chat answer to: "${text.slice(0, 80)}". The real server answers with Gemini.`
+          : `(Demo) Đây là câu trả lời mẫu cho: "${text.slice(0, 80)}". Máy chủ thật sẽ trả lời bằng Gemini.`;
+        const msg = { role: "assistant", kind: "chat_reply", content: reply, created_at: now() };
+        s.messages.push(msg);
+        saveDb();
+        return { assistant_message: msg, state: s.state, pending_plan: s.pending_plan, plan_version: s.plan_version || null };
+      }
       if (s.state === "running") throw new ApiError({ status: 409, code: "SESSION_BUSY" });
       const magic = /\/(ratelimit|quota|llm|expired|network|timeout|mismatch)\b/.exec(text);
       if (magic && magic[1] === "mismatch") s.mismatch = true;
@@ -338,7 +348,7 @@ export async function handle(method, path, body) {
         s.clarify += 1;
         msg = { role: "assistant", kind: "question", content: "Bạn quan tâm cấp học nào?", created_at: now() };
       } else {
-        const firstUser = s.messages.find((x) => x.role === "user")?.content || text;
+        const firstUser = s.messages.find((x) => x.role === "user" && x.kind !== "chat")?.content || text;
         s.pending_plan = buildPlan(firstUser, getLang());
         s.plan_version = Math.max(2, s.plan_version + 1); // the document's confirm example uses plan_version 2
         msg = { role: "assistant", kind: "plan", content: s.pending_plan, created_at: now() };

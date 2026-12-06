@@ -115,8 +115,11 @@ def enrich_result(
         if client is None and settings.fulltext_enabled and settings.openalex_key():
             client, owns_client = FulltextClient(settings.openalex_key() or ""), True
         announce("fulltext")
+        # Read as many full texts as the user asked papers for (num_papers), so the cards and the research
+        # gaps rest on every requested paper; MAX_FULLTEXT_PER_RUN is only a server-side ceiling.
+        max_per_run = min(result.request.num_papers, settings.max_fulltext_per_run)
         texts, stats = fetch_texts(
-            papers, enabled=settings.fulltext_enabled, client=client, max_per_run=settings.max_fulltext_per_run,
+            papers, enabled=settings.fulltext_enabled, client=client, max_per_run=max_per_run,
             daily_limit=settings.fulltext_daily_limit, chars_per_paper=settings.fulltext_chars_per_paper,
             daily_credits=settings.openalex_daily_credits, reserve_credits=settings.openalex_reserve_credits,
             priority=fulltext_priority(result),

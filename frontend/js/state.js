@@ -13,6 +13,7 @@ export const state = {
   pendingPlan: null,
   messages: [], // server messages plus local ones (welcome, error, progress anchors)
   busy: false, // a chat request is in flight
+  chatMode: "plan", // composer mode: plan (planner) | chat (free chat, never changes the plan)
   job: null, // live model of the research job (see jobmodel.js)
   run: null, // GET /api/runs/{id} body
   activeTab: "activity",

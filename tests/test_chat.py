@@ -263,3 +263,44 @@ def test_session_language_comes_from_first_user_message():
                {"role": "assistant", "kind": "question", "content": "?"}]
     assert session_language(history, "graph neural networks please") == "vi"
     assert session_language([], "graph neural networks") == "en"
+
+
+def test_chat_mode_answers_without_touching_the_plan(settings):
+    h = Harness(settings, [propose(), turn(text="Học sâu là một nhánh của học máy.")])
+    h.say("rõ ràng")
+    before = h.session()
+    resp = h.client.post(f"/api/chat/sessions/{h.sid}/messages", json={"text": "Học sâu là gì?", "mode": "chat"})
+    body = resp.json()
+    assert resp.status_code == 200 and body["assistant_message"]["kind"] == "chat_reply"
+    assert body["assistant_message"]["content"] == "Học sâu là một nhánh của học máy."
+    assert body["state"] == "plan_proposed" and body["plan_version"] == before["plan_version"]
+    assert h.llm.tools_seen[-1] == []  # the assistant cannot call planner tools
+    assert [m["kind"] for m in h.session()["messages"]][-2:] == ["chat", "chat_reply"]
+
+
+def test_planner_never_sees_chat_messages(settings):
+    h = Harness(settings, [turn(text="Định nghĩa: ..."), propose()])
+    h.client.post(f"/api/chat/sessions/{h.sid}/messages", json={"text": "SECRET_CHAT_TOPIC là gì?", "mode": "chat"})
+    h.say("rõ ràng", skip_clarify=True)
+    planner_prompt = h.llm.requests[-1][0].parts[0].text
+    assert "SECRET_CHAT_TOPIC" not in planner_prompt and "This is the first message" not in planner_prompt
+
+
+def test_chat_mode_is_allowed_while_research_runs(settings):
+    h = Harness(settings, [propose(), turn(text="Vẫn trả lời được.")])
+    h.say("rõ ràng")
+    import threading
+
+    gate = threading.Event()
+    original = h.research
+
+    def slow(request, settings=None, **kw):
+        gate.wait(2)
+        return original(request, settings=settings, **kw)
+
+    h.app.dependency_overrides[get_research_fn] = lambda: slow
+    h.client.post(f"/api/chat/sessions/{h.sid}/confirm", json={"plan_version": 1})
+    resp = h.client.post(f"/api/chat/sessions/{h.sid}/messages", json={"text": "CNN là gì?", "mode": "chat"})
+    assert resp.status_code == 200 and resp.json()["state"] == "running"
+    gate.set()
+    assert h.wait_done()["state"] == "done"

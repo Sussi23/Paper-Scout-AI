@@ -63,9 +63,9 @@ export const api = {
   usage: () => request("GET", "/api/usage"),
   createSession: () => request("POST", "/api/chat/sessions"),
   getSession: (sid) => request("GET", `/api/chat/sessions/${sid}`, { notFoundCode: "SESSION_NOT_FOUND" }),
-  postMessage: (sid, text, skipClarify = false) =>
+  postMessage: (sid, text, skipClarify = false, mode = "plan") =>
     request("POST", `/api/chat/sessions/${sid}/messages`, {
-      body: { text, skip_clarify: skipClarify }, timeout: CHAT_TIMEOUT_MS, notFoundCode: "SESSION_NOT_FOUND",
+      body: { text, skip_clarify: skipClarify, mode }, timeout: CHAT_TIMEOUT_MS, notFoundCode: "SESSION_NOT_FOUND",
     }),
   confirm: (sid, planVersion, overrides) =>
     request("POST", `/api/chat/sessions/${sid}/confirm`, {
