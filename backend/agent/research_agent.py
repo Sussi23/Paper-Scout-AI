@@ -8,7 +8,9 @@ from typing import Any, Dict, List, Optional
 
 from google.genai import types
 
+from backend.agent.budget import LLMBudget, shared_budget
 from backend.agent.instructions import build_system_instruction, load_criteria, task_message
+from backend.agent.roles import RoleLLM
 from backend.agent.llm import GeminiClient, LLMClient, LLMError
 from backend.agent.run_logger import EventCallback, RunLogger
 from backend.agent.schemas import (
@@ -247,8 +249,12 @@ def run_research(
     search_backend: Optional[SearchBackend] = None,
     settings: Optional[Settings] = None,
     on_event: Optional[EventCallback] = None,
+    budget: Optional[LLMBudget] = None,
+    role_counts: Optional[Dict[str, int]] = None,
 ) -> ResearchResult:
     """Run one research request end to end and return the result (never raises for tool/LLM failures).
+
+    Every model call goes through the daily `budget` (role "searcher") and is logged as "llm_call".
 
     Model fallback: if the model runs out of quota (LLM_QUOTA) and the client supports `advance_model()`
     with another model available, the attempt is discarded and the run restarts from scratch with the next
@@ -260,6 +266,9 @@ def run_research(
     llm, backend = _build_defaults(settings, llm, search_backend)
     run_id = uuid.uuid4().hex[:12]
     log = RunLogger(run_id, settings.log_dir, settings.secret_values(), on_event)
+    budget = budget if budget is not None else shared_budget(settings.llm_daily_limits)
+    role_counts = role_counts if role_counts is not None else {}
+    llm = RoleLLM(llm, "searcher", budget, log.log, role_counts)
     registry = ToolRegistry(settings, backend)
     model_name = getattr(llm, "model", None) or settings.gemini_model or ""
 
@@ -280,7 +289,7 @@ def run_research(
         state = RunState(request=request, settings=settings, run_id=run_id, started_at=started_at)
         state.models_tried = list(models_tried)
         error = _agent_loop(state, llm, registry, system_instruction, log, current_step)
-        if error is None or error.code != "LLM_QUOTA" or not hasattr(llm, "advance_model"):
+        if error is None or error.code not in ("LLM_QUOTA", "QUOTA_EXHAUSTED") or not hasattr(llm, "advance_model"):
             break
         next_model = llm.advance_model(daily_quota=getattr(error, "daily_quota", False))
         if not next_model:
@@ -292,6 +301,7 @@ def run_research(
 
     if hasattr(llm, "set_retry_listener"):
         llm.set_retry_listener(None)  # do not log into this run's file from a later run
+    llm.detach()
     if owns_backend and hasattr(backend, "close"):
         backend.close()
     result = build_result(state, model_name)

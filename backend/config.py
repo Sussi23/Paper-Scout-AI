@@ -34,6 +34,10 @@ ENV_NAMES = (
     "LOG_DIR",
     "RUNS_DIR",
     "CRITERIA_PATH",
+    "LLM_DAILY_LIMITS",
+    "RATE_LIMIT_RESEARCH_PER_HOUR",
+    "RATE_LIMIT_MESSAGES_PER_HOUR",
+    "CACHE_TTL_HOURS",
 )
 
 _MISSING_HINTS = {
@@ -70,6 +74,10 @@ class Settings(BaseModel):
     log_dir: Path = REPO_ROOT / "logs"
     runs_dir: Path = REPO_ROOT / "runs"
     criteria_path: Path = REPO_ROOT / "evaluation" / "screening_criteria.md"
+    llm_daily_limits: Dict[str, int] = {}  # model -> requests per day (Pacific day); unknown model = no limit
+    rate_limit_research_per_hour: int = 6
+    rate_limit_messages_per_hour: int = 60
+    cache_ttl_hours: float = 24.0
 
     # -- secret access -------------------------------------------------------------------
     def gemini_key(self) -> Optional[str]:
@@ -125,6 +133,24 @@ def _parse_number(
     return value
 
 
+def _parse_limits(raw: Optional[str], errors: List[str]) -> Dict[str, int]:
+    """'model-a=450,model-b=18' -> {'model-a': 450, 'model-b': 18}."""
+    limits: Dict[str, int] = {}
+    for item in (raw or "").split(","):
+        if not item.strip():
+            continue
+        name, sep, value = item.partition("=")
+        try:
+            number = int(value.strip())
+        except ValueError:
+            number = -1
+        if not sep or not name.strip() or number < 0:
+            errors.append(f"LLM_DAILY_LIMITS item {item.strip()!r} must look like model=number.")
+            continue
+        limits[name.strip()] = number
+    return limits
+
+
 def load_settings(
     env_file: Union[str, Path, None] = DEFAULT_ENV_FILE,
     environ: Optional[Mapping[str, str]] = None,
@@ -174,6 +200,14 @@ def load_settings(
         log_dir=_resolve_path(values.get("LOG_DIR", "logs")),
         runs_dir=_resolve_path(values.get("RUNS_DIR", "runs")),
         criteria_path=_resolve_path(values.get("CRITERIA_PATH", "evaluation/screening_criteria.md")),
+        llm_daily_limits=_parse_limits(values.get("LLM_DAILY_LIMITS"), errors),
+        rate_limit_research_per_hour=_parse_number(
+            "RATE_LIMIT_RESEARCH_PER_HOUR", values.get("RATE_LIMIT_RESEARCH_PER_HOUR"), 6, int, 1, 10000, errors
+        ),
+        rate_limit_messages_per_hour=_parse_number(
+            "RATE_LIMIT_MESSAGES_PER_HOUR", values.get("RATE_LIMIT_MESSAGES_PER_HOUR"), 60, int, 1, 100000, errors
+        ),
+        cache_ttl_hours=_parse_number("CACHE_TTL_HOURS", values.get("CACHE_TTL_HOURS"), 24.0, float, 0.0, 720.0, errors),
     )
     if errors:
         raise ConfigError("Invalid configuration:\n- " + "\n- ".join(errors))

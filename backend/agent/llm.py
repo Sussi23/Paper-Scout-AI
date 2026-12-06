@@ -135,6 +135,7 @@ class GeminiClient:
         self._secrets = [s for s in [api_key, *secrets] if s]
         self._last_call: Optional[float] = None
         self._retry_listener: Optional[RetryListener] = None
+        self._attempt_hook: Optional[Callable[[str], None]] = None
         self._client = client or genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
 
     def _throttle(self) -> None:
@@ -173,6 +174,11 @@ class GeminiClient:
                 self.model = name
                 return name
         return None
+
+    def set_attempt_hook(self, hook: Optional[Callable[[str], None]]) -> None:
+        """Called with the model name before EVERY HTTP attempt (retries included); may raise to stop
+        (the daily budget raises QuotaExhausted). None detaches it."""
+        self._attempt_hook = hook
 
     def set_retry_listener(self, listener: Optional[RetryListener]) -> None:
         """Called on every retry with {"attempt", "code", "status", "delay_s"} (None detaches it)."""
@@ -213,6 +219,8 @@ class GeminiClient:
     def _call(self, contents: Sequence[types.Content], config: types.GenerateContentConfig) -> LLMResponse:
         last: Optional[LLMError] = None
         for attempt in range(self._max_retries + 1):
+            if self._attempt_hook is not None:
+                self._attempt_hook(self.model)  # budget check: raises before any request is sent
             self._throttle()
             try:
                 resp = self._client.models.generate_content(
