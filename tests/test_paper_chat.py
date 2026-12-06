@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from backend import main as main_mod
 from backend.agent.llm import LLMError
-from backend.agent.paper_chat import MAX_STEPS, NO_ANSWER, ChatContext, PaperChat
+from backend.agent.paper_chat import MAX_LISTED_PAPERS, MAX_LISTED_TITLE, MAX_STEPS, NO_ANSWER, ChatContext, PaperChat
 from backend.agent.pipeline import save_texts
 from backend.agent.schemas import ScreenedEntry
 from backend.main import create_app, get_llm_factory, get_search_factory, persist_result
@@ -83,6 +83,24 @@ def test_history_last_four_in_first_message():
     PaperChat(llm, FakeOpenAlex()).ask(ctx(), "new question", history)
     first = llm.requests[0][0].parts[0].text
     assert "Q: q1" not in first and "Q: q2" in first and "Q: q5" in first and "User question: new question" in first
+
+
+def test_first_message_lists_other_papers_with_titles_then_ids_only():
+    llm = FakeLLM([answer()])
+    PaperChat(llm, FakeOpenAlex()).ask(ctx(), "compare with the dashboards paper")
+    first = llm.requests[0][0].parts[0].text
+    assert f"- {W(2)} - Other paper (" in first and f"- {W(1)} -" not in first
+
+    many = ctx()
+    for i in range(3, 3 + MAX_LISTED_PAPERS + 2):
+        many.run_papers[W(i)] = make_selected(W(i), f"Paper {i} " + "x" * 200).metadata
+    llm = FakeLLM([answer()])
+    PaperChat(llm, FakeOpenAlex()).ask(many, "q")
+    first = llm.requests[0][0].parts[0].text
+    listed = [line for line in first.splitlines() if line.startswith("- W")]
+    assert len(listed) == MAX_LISTED_PAPERS and all(len(line) < MAX_LISTED_TITLE + 40 for line in listed)
+    last_two = [W(i) for i in range(MAX_LISTED_PAPERS + 2, MAX_LISTED_PAPERS + 4)]
+    assert f"- more, ids only: {', '.join(last_two)}" in first
 
 
 class FallbackLLM(FakeLLM):

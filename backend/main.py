@@ -606,8 +606,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         result = load_result(current, run_id)
         if result is None:
             return _error(404, "Run not found.", code="RUN_NOT_FOUND")
-        run_papers = {e.metadata.paper_id: e.metadata for e in result.screened}
-        run_papers.update({s.metadata.paper_id: s.metadata for s in result.selected})
+        # selected papers first, so they are the ones listed with titles to the model
+        run_papers = {s.metadata.paper_id: s.metadata for s in result.selected}
+        for e in result.screened:
+            run_papers.setdefault(e.metadata.paper_id, e.metadata)
         if paper_id not in run_papers:
             return _error(404, "This paper is not part of the run.", code="PAPER_NOT_IN_RUN")
         who = body.session_id or client_ip(request)

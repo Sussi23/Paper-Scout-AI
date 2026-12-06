@@ -29,6 +29,8 @@ MAX_HISTORY = 4
 LIST_LIMIT = 10
 MAX_TEXT_FOR_MODEL = 12000
 MAX_ANSWER_CHARS = 3000
+MAX_LISTED_PAPERS = 60  # other run papers listed with titles in the first message; the rest by id only
+MAX_LISTED_TITLE = 120
 NO_ANSWER = {
     "vi": "Xin lỗi, tôi chưa trả lời được câu hỏi này trong giới hạn cho phép. Bạn thử hỏi cụ thể hơn nhé.",
     "en": "Sorry, I could not answer this question within the allowed steps. Please try a more specific question.",
@@ -106,6 +108,11 @@ def _card_view(card: Optional[PaperCard]) -> Optional[Dict[str, str]]:
     return out or None
 
 
+def _clip(text: Optional[str], limit: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
 def _brief(paper: PaperMetadata) -> Dict[str, Any]:
     return {"paper_id": paper.paper_id, "title": paper.title, "year": paper.year,
             "abstract": (paper.abstract or "")[:400] or None}
@@ -178,8 +185,15 @@ class PaperChat:
         self._llm, self._backend, self._log = llm, backend, log
 
     def _first_message(self, ctx: ChatContext, question: str, history: Sequence[Dict[str, str]]) -> str:
+        others = [p for pid, p in ctx.run_papers.items() if pid != ctx.focus.paper_id]
         lines = [f"Focus paper: {ctx.focus.paper_id} - {ctx.focus.title} ({ctx.focus.year or 'n.d.'})",
-                 f"Other papers in this run: {', '.join(p for p in ctx.run_papers if p != ctx.focus.paper_id) or 'none'}"]
+                 "Other papers in this run (paper_id - title (year)), for compare_with:" if others
+                 else "Other papers in this run: none"]
+        # titles let the model map "the paper about X" to a paper_id without spending steps on guesses
+        for p in others[:MAX_LISTED_PAPERS]:
+            lines.append(f"- {p.paper_id} - {_clip(p.title, MAX_LISTED_TITLE)} ({p.year or 'n.d.'})")
+        if len(others) > MAX_LISTED_PAPERS:
+            lines.append(f"- more, ids only: {', '.join(p.paper_id for p in others[MAX_LISTED_PAPERS:])}")
         if history:
             lines.append("Earlier questions and answers about this paper (most recent last):")
             for item in list(history)[-MAX_HISTORY:]:
