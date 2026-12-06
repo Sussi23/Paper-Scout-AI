@@ -50,6 +50,12 @@ UNSCREENED_PAPERS_REMAIN = "UNSCREENED_PAPERS_REMAIN"
 PREMATURE_FINISH_CONFIRM = "PREMATURE_FINISH_CONFIRM"
 INTERNAL_ERROR = "INTERNAL_ERROR"  # extra code: unexpected exception inside a tool
 YEAR_IGNORED = "YEAR_IGNORED"  # guard: unbounded-looking year from the model dropped (request has no bound)
+FIELD_ALIAS = "FIELD_ALIAS"  # guard: a known misspelling of a field name was accepted (e.g. paper_reason)
+
+# Field names models were seen to use instead of `reason` (gemini-3.5-flash-lite wrote `paper_reason`
+# next to `paper_type` in a live run). Accepted so a whole screening batch is not lost; the model is told.
+REASON_ALIASES = ("paper_reason", "relevance_reason")
+ASSESSMENT_FIELDS = ("paper_id", "label", "reason", "confidence", "paper_type")
 
 MAX_REASON_CHARS = 600
 MAX_RATIONALE_LOG_CHARS = 500
@@ -476,6 +482,7 @@ class ToolRegistry:
         relabeled = 0
         labels_this_step = {label.value: 0 for label in RelevanceLabel}
         adjusted: List[Dict[str, str]] = []
+        aliased: set = set()
 
         def reject(pid: Any, code: str, message: str) -> None:
             rejected.append({"paper_id": str(pid), "code": code, "message": message})
@@ -496,8 +503,16 @@ class ToolRegistry:
                 reject(pid, INVALID_LABEL, f"label must be one of: {allowed}.")
                 continue
             reason = item.get("reason")
+            if not isinstance(reason, str):
+                alias = next((k for k in REASON_ALIASES if isinstance(item.get(k), str)), None)
+                if alias is not None:
+                    reason = item[alias]
+                    aliased.add(alias)
             if not isinstance(reason, str) or len(reason.strip()) < 5:
-                reject(pid, INVALID_ARGS, "reason must be a non-empty string (at least 5 characters).")
+                received = ", ".join(sorted(str(k) for k in item)) or "none"
+                reject(pid, INVALID_ARGS,
+                       f"reason must be a non-empty string (at least 5 characters) in the field named `reason`. "
+                       f"Fields received: {received}. Expected fields: {', '.join(ASSESSMENT_FIELDS)}.")
                 continue
             reason = reason.strip()[:MAX_REASON_CHARS]
             # only paper_id/label/reason/confidence/paper_type are read; any extra field is ignored.
@@ -540,6 +555,10 @@ class ToolRegistry:
             "status": "ok", "accepted": accepted, "rejected": rejected, "adjusted": adjusted,
             "progress": state.progress(),
         }
+        if aliased:
+            names = ", ".join(sorted(aliased))
+            response["note"] = f"Use the field name `reason` (you sent `{names}`); it was accepted this time."
+            log.guard(FIELD_ALIAS, step, tool="record_screening", fields=sorted(aliased))
         return ToolOutcome(response, summary, metrics=metrics)
 
     def _finish_research(self, args: Dict[str, Any], state: RunState, step: int, log: RunLogger) -> ToolOutcome:

@@ -253,3 +253,42 @@ def test_run_attaches_rankings_and_groups(settings, tmp_path):
     assert result.groups.by_venue_type["journal"] == [W(1), W(2)]
     screened = {e.metadata.paper_id: e for e in result.screened}
     assert screened[W(1)].ranking.sjr_quartile == "Q1"
+
+
+# ----- live finding: flash-lite wrote `paper_reason` instead of `reason` -------------------------------
+def test_paper_reason_alias_accepted_and_model_told(settings):
+    from tests.fakes import tool_responses
+
+    def screen_with_alias(contents):
+        ids = last_progress(contents).get("unscreened_ids", [])
+        items = [{"paper_id": pid, "label": "Not Relevant", "paper_reason": "Off topic for this request.",
+                  "confidence": "high", "paper_type": "method"} for pid in ids]
+        return turn(fc("record_screening", assessments=items, rationale="Screening."))
+
+    script = [
+        turn(fc("search_papers", query="adaptive learning", rationale="Start broad.")),
+        screen_with_alias,
+        turn(fc("finish_research", reason="Done.")),
+        turn(fc("finish_research", reason="Confirmed.")),
+    ]
+    llm = FakeLLM(script)
+    result = run_research(req(), llm=llm, search_backend=FakeOpenAlex(), settings=settings)
+    assert all(e.label is not None for e in result.screened)
+    assert {e.reason for e in result.screened} == {"Off topic for this request."}
+    response = tool_responses(llm.requests[2])[0]
+    assert response["status"] == "ok" and "`reason`" in response["note"] and "paper_reason" in response["note"]
+
+
+def test_missing_reason_error_lists_received_fields(settings):
+    from tests.fakes import tool_responses
+
+    def bad(contents):
+        ids = last_progress(contents).get("unscreened_ids", [])
+        return turn(fc("record_screening", rationale="Screening.", assessments=[
+            {"paper_id": ids[0], "label": "Relevant", "why": "Some text here."}]))
+
+    llm = FakeLLM([turn(fc("search_papers", query="adaptive learning", rationale="Start.")), bad,
+                   turn(fc("finish_research", reason="Done."))])
+    run_research(req(), llm=llm, search_backend=FakeOpenAlex(), settings=settings.model_copy(update={"max_model_steps": 3}))
+    message = tool_responses(llm.requests[2])[0]["rejected"][0]["message"]
+    assert "Fields received: label, paper_id, why" in message and "Expected fields: paper_id, label, reason" in message

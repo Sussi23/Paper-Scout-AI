@@ -51,6 +51,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--yes", action="store_true", help="confirm that real quota may be spent")
     parser.add_argument("--message", action="append", help="user message(s) for the planner")
+    parser.add_argument("--question", default="What is the main result and how was it measured?",
+                        help="question asked about the first selected paper")
     args = parser.parse_args()
     if not args.yes:
         print("This demo calls real Gemini and OpenAlex APIs. Re-run with --yes to continue.")
@@ -87,7 +89,10 @@ def main() -> int:
     print(f"\nrun {run_id}: {result['status']} - {result['message']}")
     print("stages:", [(s["name"], s["status"]) for s in result.get("stages", [])])
     print("groups:", json.dumps(result.get("groups"), ensure_ascii=False))
-    print("cards:", len(result.get("cards", [])), "| fulltext:", json.dumps(result.get("fulltext_stats")))
+    sources = {}
+    for card in result.get("cards", []):
+        sources[card["source"]] = sources.get(card["source"], 0) + 1
+    print("cards:", len(result.get("cards", [])), "by source:", sources, "| fulltext:", json.dumps(result.get("fulltext_stats")))
     for gap in result.get("gaps", []):
         print(f"  {gap['gap_id']}: {gap['title']} (based on {', '.join(gap['based_on'])})")
     if result.get("gaps_disclaimer"):
@@ -104,7 +109,7 @@ def main() -> int:
     if result.get("selected_ids"):
         pid = result["selected_ids"][0]
         answer = client.post(f"/api/runs/{run_id}/papers/{pid}/chat",
-                             json={"question": "What is the main result and how was it measured?", "session_id": sid}).json()
+                             json={"question": args.question, "session_id": sid}).json()
         print(f"\nQ about {pid}: {answer.get('answer', answer)}")
         print("refs:", [r["paper_id"] for r in answer.get("source_refs", [])], "| steps:", answer.get("steps"))
 
