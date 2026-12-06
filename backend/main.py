@@ -29,6 +29,7 @@ from backend.config import ConfigError, Settings, load_settings
 from backend.jobs import FINAL, Job, JobContext, JobManager, RateLimiter, ResultCache, cache_key
 from backend.sessions import Session, SessionStore
 from backend.tools.export import export_csv
+from backend.tools.rankings import load_rankings
 from backend.tools.search import OpenAlexClient, SearchBackend
 
 logger = logging.getLogger(__name__)
@@ -278,11 +279,19 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/health")
     def health(current: Settings = Depends(get_settings)) -> Dict[str, Any]:
+        roles = ("planner", "searcher", "extractor", "gap_analyst", "gap_verifier", "paper_chat")
         return {
             "status": "ok",
             "model": current.gemini_model,
             "gemini_key_configured": bool(current.gemini_key()),
             "openalex_key_configured": bool(current.openalex_key()),
+            "features": {  # added for the chat pipeline; the keys above are unchanged
+                "fulltext_enabled": current.fulltext_enabled,
+                "rankings_loaded": load_rankings(current.scimago_path).loaded,
+                "models_by_role": {role: (role_models(role, current) or [None])[0] for role in roles},
+                "max_gap_verifications": current.max_gap_verifications,
+                "max_paper_questions": current.max_paper_questions,
+            },
         }
 
     @app.post("/api/research", response_model=ResearchResult)

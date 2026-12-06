@@ -262,14 +262,29 @@ Endpoint này trả nguyên file JSON đã lưu, nên kết quả cũ có thể 
 ### `GET /api/exports/{run_id}`
 
 Trả file CSV của `selected` (`text/csv`, UTF-8 có BOM để Excel đọc đúng tiếng Việt, tên file
-`paperscout_{run_id}.csv`; các cột Title, Authors, Year, DOI, Source URL, Abstract, Relevance, Relevance Reason).
+`paperscout_{run_id}.csv`; các cột Title, Authors, Year, DOI, Source URL, Abstract, Relevance, Relevance Reason,
+Confidence, Paper Type; cột mới chỉ được thêm vào cuối).
 `404` nếu không tồn tại. `run_id` phải khớp `^[a-f0-9]{12}$`; giá trị khác bị từ chối (`422`, hoặc `404` khi giá trị
 chứa dấu phân cách đường dẫn nên không khớp route), nhờ đó chống được path traversal.
 File CSV tương ứng của lần chạy mẫu nằm ở [`demo/sample_results.csv`](../demo/sample_results.csv).
 
 ### `GET /health`
 
-`{"status": "ok", "model": "...", "gemini_key_configured": true, "openalex_key_configured": true}`.
+`{"status": "ok", "model": "...", "gemini_key_configured": true, "openalex_key_configured": true, "features": {...}}`.
+`features` (thêm cùng chat pipeline) có `fulltext_enabled`, `rankings_loaded`, `models_by_role`, `max_gap_verifications`
+và `max_paper_questions`.
+
+### Chat pipeline (phiên chat, job, thẻ tóm tắt, khoảng trống nghiên cứu, hỏi đáp về bài)
+
+Các endpoint mới được mô tả cho frontend trong [`docs/API_CHAT.md`](../docs/API_CHAT.md). Tóm tắt:
+
+- Phiên chat: `POST /api/chat/sessions`, `POST .../messages`, `POST .../confirm`, `GET /api/chat/sessions/{id}`.
+- Job: `POST /api/jobs/research`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/events` (SSE), `GET /api/usage`.
+- `POST /api/runs/{run_id}/gaps/{gap_id}/verify` và `POST /api/runs/{run_id}/papers/{paper_id}/chat`.
+
+Job và phiên chat chạy thêm pipeline sau nghiên cứu: venues → fulltext → cards → gaps. Stage nào lỗi thì kết quả chỉ bị
+"degraded". `POST /api/research` cũ không chạy pipeline này. Các quyết định thiết kế: D12–D17 trong
+[`docs/DECISIONS.md`](../docs/DECISIONS.md).
 
 ## 3. Kiểm thử
 
@@ -312,10 +327,23 @@ backend/               (backend: đã có)
     llm.py             client Gemini (giãn cách gọi, retry/backoff), giao diện LLMClient
     tool_registry.py   khai báo 4 tool, kiểm tra tham số, điều phối, mã lỗi
     run_logger.py      logger JSONL có che secret
+    screening_rules.py luật nhãn do code áp dụng (abstract, confidence, paper_type)
+    budget.py          hạn mức gọi model mỗi ngày (theo giờ Pacific)
+    roles.py           RoleLLM: budget + log theo role; gọi JSON có model dự phòng
+    planner.py         role planner: làm rõ vấn đề, đề xuất kế hoạch
+    pipeline.py        các stage sau nghiên cứu: venues, fulltext, cards, gaps
+    extractor.py       role extractor: thẻ tóm tắt, kiểm tra trích dẫn bằng code
+    gaps.py            role gap_analyst / gap_verifier: khoảng trống nghiên cứu và kiểm chứng
+    paper_chat.py      role paper_chat: hỏi đáp về một bài (tối đa 4 bước)
+  jobs.py              hàng đợi job, sự kiện, rate limit, cache kết quả
+  sessions.py          phiên chat (trong bộ nhớ, có TTL)
   tools/
     search.py          client OpenAlex và các thao tác tìm kiếm / bài liên quan
     processing.py      chuẩn hoá, lọc theo năm, loại trùng
     export.py          xuất CSV
+    rankings.py        tra cứu xếp hạng SCImago (CSV cục bộ, tuỳ chọn)
+    fulltext.py        tải và đọc toàn văn TEI từ OpenAlex content API
+data/scimago/          README hướng dẫn đặt file SCImago (file CSV không commit)
 scripts/               các script hỗ trợ, chạy từ thư mục gốc repo (xem bảng bên dưới)
 tests/                 bộ test offline (test_report.md: để trống, thành viên khác thêm)
 demo/
@@ -340,6 +368,7 @@ Các script:
 | `scripts/check_connection.py` | kiểm tra nhanh Gemini (văn bản + function calling) | 2 request nhỏ |
 | `scripts/check_openalex.py` | kiểm tra nhanh OpenAlex (tìm kiếm + bài liên quan) | 1 lượt tìm |
 | `scripts/live_demo.py` | chạy 3 request thật; ghi `demo/logs/` và `demo/results/` | có |
+| `scripts/live_chat_demo.py --yes` | chạy cả luồng chat thật (kế hoạch → nghiên cứu → thẻ → kiểm chứng → hỏi đáp) | có |
 | `scripts/show_log.py` | in timeline dễ đọc của một file log | không |
 | `scripts/baseline_script.py` | bản đối chứng không phải agent (từ khoá cố định, luôn 3 lượt tìm) | có |
 | `scripts/scan_secrets.py` | quét file/lịch sử git tìm secret bị lộ (không in giá trị) | không |

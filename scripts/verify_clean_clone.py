@@ -33,7 +33,7 @@ CONFIG_NAMES = {
     "ALLOWED_ORIGINS", "LOG_DIR", "RUNS_DIR", "CRITERIA_PATH",
 }
 EXPECTED_MISSING = ("GEMINI_API_KEY", "GEMINI_MODEL", "OPENALEX_API_KEY")
-MIN_TESTS = 176  # tests collected by the offline suite when this was set; more is fine, fewer fails
+MIN_TESTS = 270  # tests collected by the offline suite when this was set; more is fine, fewer fails
 _OUTCOME = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)")
 
 
