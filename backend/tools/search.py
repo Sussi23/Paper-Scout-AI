@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 import httpx
 
 from backend.agent.schemas import PaperMetadata
+from backend.tools import credits
 from backend.tools.processing import (
     FilterStats,
     SeenIndex,
@@ -66,8 +67,10 @@ class OpenAlexClient:
         max_retries: int = 3,
         transport: Optional[httpx.BaseTransport] = None,
         sleep: Callable[[float], None] = time.sleep,
+        ledger: Optional["credits.CreditLedger"] = None,
     ) -> None:
         self._key = api_key
+        self._ledger = ledger  # None = the process-wide ledger
         self._max_retries = max_retries
         self._sleep = sleep
         self._http = httpx.Client(
@@ -114,6 +117,7 @@ class OpenAlexClient:
             else:
                 status = resp.status_code
                 if status == 200:
+                    (self._ledger or credits.shared_ledger()).spend(credits.classify(path, params))
                     try:
                         data = resp.json()
                     except ValueError:

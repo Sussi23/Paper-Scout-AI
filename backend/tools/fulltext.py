@@ -24,6 +24,7 @@ from defusedxml import ElementTree as SafeET
 from defusedxml.common import DefusedXmlException
 
 from backend.agent.schemas import FulltextStats, PaperMetadata
+from backend.tools import credits
 
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines include the request URL (with the key)
@@ -144,8 +145,10 @@ class FulltextClient:
     """Downloads TEI XML from the OpenAlex content API. Never raises anything but FulltextError."""
 
     def __init__(self, api_key: str, *, base_url: str = CONTENT_BASE_URL, timeout: float = 30.0,
-                 transport: Optional[httpx.BaseTransport] = None) -> None:
+                 transport: Optional[httpx.BaseTransport] = None,
+                 ledger: Optional["credits.CreditLedger"] = None) -> None:
         self._key = api_key
+        self._ledger = ledger  # None = the process-wide ledger
         self._http = httpx.Client(base_url=base_url, timeout=timeout, transport=transport, follow_redirects=True,
                                   headers={"Accept": "application/xml"})
 
@@ -168,6 +171,7 @@ class FulltextClient:
                         if size > MAX_XML_BYTES:
                             raise FulltextError("too_large")
                         chunks.append(chunk)
+                    (self._ledger or credits.shared_ledger()).spend("content")
                     return b"".join(chunks)
         except FulltextError:
             raise
@@ -243,10 +247,21 @@ def fetch_texts(
     chars_per_paper: int,
     cache: Optional[FulltextCache] = None,
     daily: Optional[DailyCounter] = None,
+    ledger: Optional["credits.CreditLedger"] = None,
+    daily_credits: int = 10000,
+    reserve_credits: int = 4000,
+    priority: Optional[Sequence[str]] = None,
 ) -> Tuple[Dict[str, PaperText], FulltextStats]:
-    """Text for every paper: budgeted full text when possible, else the abstract with a reason."""
+    """Text for every paper: budgeted full text when possible, else the abstract with a reason.
+
+    Downloads are tried in `priority` order (paper ids; others after them, in input order). Cache hits cost
+    nothing. A download is skipped ("credit_reserve") when it would take the day's OpenAlex credits below
+    `reserve_credits`; searches are never affected by this check."""
     cache = cache if cache is not None else SHARED_CACHE
     daily = daily if daily is not None else SHARED_DAILY
+    ledger = ledger if ledger is not None else credits.shared_ledger()
+    rank = {pid: i for i, pid in enumerate(priority or [])}
+    papers = sorted(papers, key=lambda p: rank.get(p.paper_id, len(rank)))  # stable: input order otherwise
     stats = FulltextStats(enabled=enabled)
     texts: Dict[str, PaperText] = {}
 
@@ -277,6 +292,9 @@ def fetch_texts(
             continue
         if stats.attempted >= max_per_run:
             texts[pid] = fallback(paper, "run_limit")
+            continue
+        if not ledger.can_spend(credits.CREDIT_COSTS["content"], daily_credits, reserve_credits):
+            texts[pid] = fallback(paper, "credit_reserve")
             continue
         if not daily.try_consume(daily_limit):
             texts[pid] = fallback(paper, "daily_limit")

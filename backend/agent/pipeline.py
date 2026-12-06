@@ -48,6 +48,20 @@ def load_texts(settings: Settings, run_id: str) -> Dict[str, PaperText]:
         return {}
 
 
+_LABEL_RANK = {"Relevant": 0, "Possibly Relevant": 1}
+_CONFIDENCE_RANK = {"high": 0, "medium": 1, "low": 2}
+
+
+def fulltext_priority(result: ResearchResult) -> List[str]:
+    """Selected paper ids in the order full text is worth fetching: label, then confidence, then discovery."""
+    discovery = {e.metadata.paper_id: i for i, e in enumerate(result.screened)}
+    fallback = {s.metadata.paper_id: len(discovery) + i for i, s in enumerate(result.selected)}
+    ordered = sorted(result.selected, key=lambda s: (
+        _LABEL_RANK.get(s.label.value, 2), _CONFIDENCE_RANK.get(s.confidence, 1),
+        discovery.get(s.metadata.paper_id, fallback[s.metadata.paper_id])))
+    return [s.metadata.paper_id for s in ordered]
+
+
 def enrich_result(
     result: ResearchResult,
     *,
@@ -104,6 +118,8 @@ def enrich_result(
         texts, stats = fetch_texts(
             papers, enabled=settings.fulltext_enabled, client=client, max_per_run=settings.max_fulltext_per_run,
             daily_limit=settings.fulltext_daily_limit, chars_per_paper=settings.fulltext_chars_per_paper,
+            daily_credits=settings.openalex_daily_credits, reserve_credits=settings.openalex_reserve_credits,
+            priority=fulltext_priority(result),
         )
         failed = stats.attempted - stats.fetched
         record("fulltext", "degraded" if failed else ("done" if settings.fulltext_enabled else "skipped"),

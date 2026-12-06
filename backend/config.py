@@ -50,6 +50,8 @@ ENV_NAMES = (
     "MAX_GAP_VERIFICATIONS",
     "GAP_VERIFY_SEARCHES",
     "MAX_PAPER_QUESTIONS",
+    "OPENALEX_DAILY_CREDITS",
+    "OPENALEX_RESERVE_CREDITS",
 )
 
 _MISSING_HINTS = {
@@ -96,12 +98,14 @@ class Settings(BaseModel):
     extract_model: Optional[str] = None  # None = use gemini_model
     gap_model: Optional[str] = None  # None = use gemini_model
     fulltext_enabled: bool = False
-    max_fulltext_per_run: int = 10
-    fulltext_daily_limit: int = 300
+    max_fulltext_per_run: int = 5
+    fulltext_daily_limit: int = 50
     fulltext_chars_per_paper: int = 12000
     max_gap_verifications: int = 3
     gap_verify_searches: int = 2
     max_paper_questions: int = 5
+    openalex_daily_credits: int = 10000  # free key: 10,000 credits = 1 USD per UTC day
+    openalex_reserve_credits: int = 4000  # full-text downloads never take the day below this
 
     # -- secret access -------------------------------------------------------------------
     def gemini_key(self) -> Optional[str]:
@@ -250,9 +254,9 @@ def load_settings(
         extract_model=values.get("EXTRACT_MODEL") or None,
         gap_model=values.get("GAP_MODEL") or None,
         fulltext_enabled=_parse_bool("FULLTEXT_ENABLED", values.get("FULLTEXT_ENABLED"), False, errors),
-        max_fulltext_per_run=_parse_number("MAX_FULLTEXT_PER_RUN", values.get("MAX_FULLTEXT_PER_RUN"), 10, int, 0, 30, errors),
+        max_fulltext_per_run=_parse_number("MAX_FULLTEXT_PER_RUN", values.get("MAX_FULLTEXT_PER_RUN"), 5, int, 0, 30, errors),
         fulltext_daily_limit=_parse_number(
-            "FULLTEXT_DAILY_LIMIT", values.get("FULLTEXT_DAILY_LIMIT"), 300, int, 0, 100000, errors
+            "FULLTEXT_DAILY_LIMIT", values.get("FULLTEXT_DAILY_LIMIT"), 50, int, 0, 100000, errors
         ),
         fulltext_chars_per_paper=_parse_number(
             "FULLTEXT_CHARS_PER_PAPER", values.get("FULLTEXT_CHARS_PER_PAPER"), 12000, int, 1000, 50000, errors
@@ -262,6 +266,12 @@ def load_settings(
         ),
         gap_verify_searches=_parse_number("GAP_VERIFY_SEARCHES", values.get("GAP_VERIFY_SEARCHES"), 2, int, 1, 5, errors),
         max_paper_questions=_parse_number("MAX_PAPER_QUESTIONS", values.get("MAX_PAPER_QUESTIONS"), 5, int, 0, 50, errors),
+        openalex_daily_credits=_parse_number(
+            "OPENALEX_DAILY_CREDITS", values.get("OPENALEX_DAILY_CREDITS"), 10000, int, 0, 100_000_000, errors
+        ),
+        openalex_reserve_credits=_parse_number(
+            "OPENALEX_RESERVE_CREDITS", values.get("OPENALEX_RESERVE_CREDITS"), 4000, int, 0, 100_000_000, errors
+        ),
     )
     if errors:
         raise ConfigError("Invalid configuration:\n- " + "\n- ".join(errors))

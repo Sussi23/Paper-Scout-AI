@@ -666,7 +666,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/usage")
     def usage(request: Request) -> Dict[str, Any]:
-        return request.app.state.budget.usage()
+        from backend.tools import credits as credits_mod, fulltext as fulltext_mod
+
+        current: Settings = request.app.state.settings
+        out = request.app.state.budget.usage()
+        out["openalex_credits"] = credits_mod.shared_ledger().usage(
+            current.openalex_daily_credits, current.openalex_reserve_credits)  # never contains the key
+        out["fulltext"] = {"enabled": current.fulltext_enabled, "downloads_today": fulltext_mod.SHARED_DAILY.used,
+                           "daily_limit": current.fulltext_daily_limit, "max_per_run": current.max_fulltext_per_run}
+        return out
 
     # --- saved results --------------------------------------------------------------------------------
     @app.get("/api/runs/{run_id}")

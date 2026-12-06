@@ -131,3 +131,6 @@ def _fresh_fulltext_state(monkeypatch):
 
     monkeypatch.setattr(fulltext, "SHARED_CACHE", fulltext.FulltextCache())
     monkeypatch.setattr(fulltext, "SHARED_DAILY", fulltext.DailyCounter())
+    from backend.tools import credits
+
+    monkeypatch.setattr(credits, "SHARED_LEDGER", credits.CreditLedger())
