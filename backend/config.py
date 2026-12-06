@@ -34,6 +34,24 @@ ENV_NAMES = (
     "LOG_DIR",
     "RUNS_DIR",
     "CRITERIA_PATH",
+    "LLM_DAILY_LIMITS",
+    "RATE_LIMIT_RESEARCH_PER_HOUR",
+    "RATE_LIMIT_MESSAGES_PER_HOUR",
+    "CACHE_TTL_HOURS",
+    "MAX_CLARIFY_TURNS",
+    "SESSION_TTL_MINUTES",
+    "SCIMAGO_PATH",
+    "EXTRACT_MODEL",
+    "GAP_MODEL",
+    "FULLTEXT_ENABLED",
+    "MAX_FULLTEXT_PER_RUN",
+    "FULLTEXT_DAILY_LIMIT",
+    "FULLTEXT_CHARS_PER_PAPER",
+    "MAX_GAP_VERIFICATIONS",
+    "GAP_VERIFY_SEARCHES",
+    "MAX_PAPER_QUESTIONS",
+    "OPENALEX_DAILY_CREDITS",
+    "OPENALEX_RESERVE_CREDITS",
 )
 
 _MISSING_HINTS = {
@@ -70,6 +88,24 @@ class Settings(BaseModel):
     log_dir: Path = REPO_ROOT / "logs"
     runs_dir: Path = REPO_ROOT / "runs"
     criteria_path: Path = REPO_ROOT / "evaluation" / "screening_criteria.md"
+    llm_daily_limits: Dict[str, int] = {}  # model -> requests per day (Pacific day); unknown model = no limit
+    rate_limit_research_per_hour: int = 6
+    rate_limit_messages_per_hour: int = 60
+    cache_ttl_hours: float = 24.0
+    max_clarify_turns: int = 3
+    session_ttl_minutes: int = 120
+    scimago_path: Path = REPO_ROOT / "data" / "scimago" / "scimago_journals.csv"  # missing file = no rankings
+    extract_model: Optional[str] = None  # None = use gemini_model
+    gap_model: Optional[str] = None  # None = use gemini_model
+    fulltext_enabled: bool = False
+    max_fulltext_per_run: int = 5
+    fulltext_daily_limit: int = 50
+    fulltext_chars_per_paper: int = 12000
+    max_gap_verifications: int = 3
+    gap_verify_searches: int = 2
+    max_paper_questions: int = 5
+    openalex_daily_credits: int = 10000  # free key: 10,000 credits = 1 USD per UTC day
+    openalex_reserve_credits: int = 4000  # full-text downloads never take the day below this
 
     # -- secret access -------------------------------------------------------------------
     def gemini_key(self) -> Optional[str]:
@@ -125,6 +161,36 @@ def _parse_number(
     return value
 
 
+def _parse_bool(name: str, raw: Optional[str], default: bool, errors: List[str]) -> bool:
+    if raw is None or raw.strip() == "":
+        return default
+    text = raw.strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    errors.append(f"{name}={raw!r} must be true or false.")
+    return default
+
+
+def _parse_limits(raw: Optional[str], errors: List[str]) -> Dict[str, int]:
+    """'model-a=450,model-b=18' -> {'model-a': 450, 'model-b': 18}."""
+    limits: Dict[str, int] = {}
+    for item in (raw or "").split(","):
+        if not item.strip():
+            continue
+        name, sep, value = item.partition("=")
+        try:
+            number = int(value.strip())
+        except ValueError:
+            number = -1
+        if not sep or not name.strip() or number < 0:
+            errors.append(f"LLM_DAILY_LIMITS item {item.strip()!r} must look like model=number.")
+            continue
+        limits[name.strip()] = number
+    return limits
+
+
 def load_settings(
     env_file: Union[str, Path, None] = DEFAULT_ENV_FILE,
     environ: Optional[Mapping[str, str]] = None,
@@ -174,6 +240,38 @@ def load_settings(
         log_dir=_resolve_path(values.get("LOG_DIR", "logs")),
         runs_dir=_resolve_path(values.get("RUNS_DIR", "runs")),
         criteria_path=_resolve_path(values.get("CRITERIA_PATH", "evaluation/screening_criteria.md")),
+        llm_daily_limits=_parse_limits(values.get("LLM_DAILY_LIMITS"), errors),
+        rate_limit_research_per_hour=_parse_number(
+            "RATE_LIMIT_RESEARCH_PER_HOUR", values.get("RATE_LIMIT_RESEARCH_PER_HOUR"), 6, int, 1, 10000, errors
+        ),
+        rate_limit_messages_per_hour=_parse_number(
+            "RATE_LIMIT_MESSAGES_PER_HOUR", values.get("RATE_LIMIT_MESSAGES_PER_HOUR"), 60, int, 1, 100000, errors
+        ),
+        cache_ttl_hours=_parse_number("CACHE_TTL_HOURS", values.get("CACHE_TTL_HOURS"), 24.0, float, 0.0, 720.0, errors),
+        max_clarify_turns=_parse_number("MAX_CLARIFY_TURNS", values.get("MAX_CLARIFY_TURNS"), 3, int, 0, 10, errors),
+        session_ttl_minutes=_parse_number("SESSION_TTL_MINUTES", values.get("SESSION_TTL_MINUTES"), 120, int, 1, 10080, errors),
+        scimago_path=_resolve_path(values.get("SCIMAGO_PATH", "data/scimago/scimago_journals.csv")),
+        extract_model=values.get("EXTRACT_MODEL") or None,
+        gap_model=values.get("GAP_MODEL") or None,
+        fulltext_enabled=_parse_bool("FULLTEXT_ENABLED", values.get("FULLTEXT_ENABLED"), False, errors),
+        max_fulltext_per_run=_parse_number("MAX_FULLTEXT_PER_RUN", values.get("MAX_FULLTEXT_PER_RUN"), 5, int, 0, 30, errors),
+        fulltext_daily_limit=_parse_number(
+            "FULLTEXT_DAILY_LIMIT", values.get("FULLTEXT_DAILY_LIMIT"), 50, int, 0, 100000, errors
+        ),
+        fulltext_chars_per_paper=_parse_number(
+            "FULLTEXT_CHARS_PER_PAPER", values.get("FULLTEXT_CHARS_PER_PAPER"), 12000, int, 1000, 50000, errors
+        ),
+        max_gap_verifications=_parse_number(
+            "MAX_GAP_VERIFICATIONS", values.get("MAX_GAP_VERIFICATIONS"), 3, int, 0, 10, errors
+        ),
+        gap_verify_searches=_parse_number("GAP_VERIFY_SEARCHES", values.get("GAP_VERIFY_SEARCHES"), 2, int, 1, 5, errors),
+        max_paper_questions=_parse_number("MAX_PAPER_QUESTIONS", values.get("MAX_PAPER_QUESTIONS"), 5, int, 0, 50, errors),
+        openalex_daily_credits=_parse_number(
+            "OPENALEX_DAILY_CREDITS", values.get("OPENALEX_DAILY_CREDITS"), 10000, int, 0, 100_000_000, errors
+        ),
+        openalex_reserve_credits=_parse_number(
+            "OPENALEX_RESERVE_CREDITS", values.get("OPENALEX_RESERVE_CREDITS"), 4000, int, 0, 100_000_000, errors
+        ),
     )
     if errors:
         raise ConfigError("Invalid configuration:\n- " + "\n- ".join(errors))

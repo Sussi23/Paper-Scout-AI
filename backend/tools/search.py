@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 import httpx
 
 from backend.agent.schemas import PaperMetadata
+from backend.tools import credits
 from backend.tools.processing import (
     FilterStats,
     SeenIndex,
@@ -26,8 +27,8 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://api.openalex.org"
 WORK_FIELDS = (
     "id,doi,title,display_name,publication_year,authorships,primary_location,"
-    "best_oa_location,abstract_inverted_index"
-)
+    "best_oa_location,abstract_inverted_index,type,open_access,cited_by_count,has_content,content_urls"
+)  # root-level fields only (OpenAlex `select` does not accept nested properties)
 MAX_RETRY_WAIT_SECONDS = 10.0
 MAX_BATCH_IDS = 100  # OpenAlex allows up to 100 values in one OR filter
 
@@ -66,8 +67,10 @@ class OpenAlexClient:
         max_retries: int = 3,
         transport: Optional[httpx.BaseTransport] = None,
         sleep: Callable[[float], None] = time.sleep,
+        ledger: Optional["credits.CreditLedger"] = None,
     ) -> None:
         self._key = api_key
+        self._ledger = ledger  # None = the process-wide ledger
         self._max_retries = max_retries
         self._sleep = sleep
         self._http = httpx.Client(
@@ -114,6 +117,7 @@ class OpenAlexClient:
             else:
                 status = resp.status_code
                 if status == 200:
+                    (self._ledger or credits.shared_ledger()).spend(credits.classify(path, params))
                     try:
                         data = resp.json()
                     except ValueError:
@@ -172,6 +176,21 @@ class OpenAlexClient:
         params = {"filter": "ids.openalex:" + "|".join(ids), "per_page": len(ids), "select": WORK_FIELDS}
         results = self._get("/works", params).get("results")
         return [w for w in results if isinstance(w, dict)] if isinstance(results, list) else []
+
+    def _filtered(self, filter_expr: str, limit: int, sort: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"filter": filter_expr, "per_page": max(1, min(limit, 100)), "select": WORK_FIELDS}
+        if sort:
+            params["sort"] = sort
+        results = self._get("/works", params).get("results")
+        return [w for w in results if isinstance(w, dict)] if isinstance(results, list) else []
+
+    def referenced_works(self, work_id: str, *, limit: int) -> List[Dict[str, Any]]:
+        """Works that `work_id` cites (its reference list), one request via the `cited_by:` filter."""
+        return self._filtered(f"cited_by:{work_id}", limit, sort="cited_by_count:desc")
+
+    def citing_works(self, work_id: str, *, limit: int) -> List[Dict[str, Any]]:
+        """Works that cite `work_id`, most cited first, one request via the `cites:` filter."""
+        return self._filtered(f"cites:{work_id}", limit, sort="cited_by_count:desc")
 
 
 @dataclass

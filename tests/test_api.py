@@ -29,9 +29,14 @@ def test_health_reports_config_without_leaking_keys(api):
     _, client = api
     resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {
+    body = resp.json()
+    features = body.pop("features")  # added by the chat pipeline; the original keys are unchanged
+    assert body == {
         "status": "ok", "model": "fake-model", "gemini_key_configured": True, "openalex_key_configured": True,
     }
+    assert features["fulltext_enabled"] is False and features["rankings_loaded"] is False
+    assert features["models_by_role"]["extractor"] == "fake-model" and set(features["models_by_role"]) == {
+        "planner", "searcher", "extractor", "gap_analyst", "gap_verifier", "paper_chat"}
     assert FAKE_GEMINI_KEY not in resp.text and FAKE_OPENALEX_KEY not in resp.text
 
 
@@ -193,6 +198,7 @@ def test_api_contract_new_fields(api):
     rows = list(csv.reader(export.content.decode("utf-8-sig").splitlines()))
     assert rows[0] == [
         "Title", "Authors", "Year", "DOI", "Source URL", "Abstract", "Relevance", "Relevance Reason", "Confidence",
+        "Paper Type",  # appended in the chat-pipeline phase 3; older columns unchanged
     ]
     assert len(rows) - 1 == len(body["selected"]) == 3  # CSV still holds only the selected papers
 

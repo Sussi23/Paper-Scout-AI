@@ -52,6 +52,7 @@ class RunState:
     used_seeds: Set[str] = field(default_factory=set)  # seeds already expanded with find_related_papers
     model_version: Optional[str] = None  # last model version reported by the API
     models_tried: List[str] = field(default_factory=list)  # models attempted in this run, in order
+    screening_rejections_in_a_row: int = 0  # record_screening calls rejected with 0 accepted, consecutively
 
     # -- budget ---------------------------------------------------------------------------
     @property

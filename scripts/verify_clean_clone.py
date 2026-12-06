@@ -31,9 +31,14 @@ CONFIG_PREFIXES = ("GEMINI_", "OPENALEX_")
 CONFIG_NAMES = {
     "MAX_SEARCHES", "MAX_MODEL_STEPS", "SEARCH_PAGE_SIZE", "ABSTRACT_CHARS_FOR_MODEL", "MAX_CONCURRENT_RUNS",
     "ALLOWED_ORIGINS", "LOG_DIR", "RUNS_DIR", "CRITERIA_PATH",
+    # chat pipeline
+    "LLM_DAILY_LIMITS", "RATE_LIMIT_RESEARCH_PER_HOUR", "RATE_LIMIT_MESSAGES_PER_HOUR", "CACHE_TTL_HOURS",
+    "MAX_CLARIFY_TURNS", "SESSION_TTL_MINUTES", "SCIMAGO_PATH", "EXTRACT_MODEL", "GAP_MODEL", "FULLTEXT_ENABLED",
+    "MAX_FULLTEXT_PER_RUN", "FULLTEXT_DAILY_LIMIT", "FULLTEXT_CHARS_PER_PAPER", "MAX_GAP_VERIFICATIONS",
+    "GAP_VERIFY_SEARCHES", "MAX_PAPER_QUESTIONS", "OPENALEX_DAILY_CREDITS", "OPENALEX_RESERVE_CREDITS",
 }
 EXPECTED_MISSING = ("GEMINI_API_KEY", "GEMINI_MODEL", "OPENALEX_API_KEY")
-MIN_TESTS = 176  # tests collected by the offline suite when this was set; more is fine, fewer fails
+MIN_TESTS = 270  # tests collected by the offline suite when this was set; more is fine, fewer fails
 _OUTCOME = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)")
 
 
@@ -137,7 +142,9 @@ def verify(branch: str, min_tests: int) -> int:
             data = json.loads(health[1])
             check(data.get("gemini_key_configured") is False and data.get("openalex_key_configured") is False,
                   "/health reports both keys as not configured", failures, health[1])
-            check(set(data) == {"status", "model", "gemini_key_configured", "openalex_key_configured"},
+            check(set(data) == {"status", "model", "gemini_key_configured", "openalex_key_configured", "features"}
+                  and set(data.get("features") or {}) == {"fulltext_enabled", "rankings_loaded", "models_by_role",
+                                                         "max_gap_verifications", "max_paper_questions"},
                   "/health exposes only the documented fields", failures, health[1])
             status, _ = http("GET", base + "/docs")
             check(status == 200, "/docs returns 200", failures)

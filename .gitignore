@@ -17,3 +17,6 @@ __pycache__/
 # OS / tooling
 .DS_Store
 node_modules/
+
+# Local data files (SCImago export is downloaded by each developer, never committed)
+data/scimago/*.csv

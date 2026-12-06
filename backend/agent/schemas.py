@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 MIN_YEAR = 1900
 CONFIDENCE_LEVELS = ("high", "medium", "low")
 Confidence = Literal["high", "medium", "low"]
+PAPER_TYPES = ("review", "method", "empirical", "dataset_benchmark", "other")
+PaperType = Literal["review", "method", "empirical", "dataset_benchmark", "other"]
 
 
 def max_year() -> int:
@@ -35,6 +37,7 @@ class ResearchRequest(BaseModel):
     num_papers: int = Field(default=10, ge=1, le=30)
     criteria: Optional[str] = None
     language: Literal["vi", "en"] = "vi"
+    plan: Optional[Dict[str, Any]] = None  # confirmed chat plan (hints only; added later, optional)
 
     @field_validator("topic", mode="before")
     @classmethod
@@ -90,6 +93,23 @@ class PaperMetadata(BaseModel):
     source_url: str
     abstract: Optional[str] = None
     source: str = "openalex"
+    # venue / access data (added later, all optional, all read from OpenAlex by code; None = not given)
+    venue_name: Optional[str] = None  # primary_location.source.display_name
+    venue_type: Optional[str] = None  # primary_location.source.type (journal, conference, repository, ...)
+    publisher: Optional[str] = None  # primary_location.source.host_organization_name
+    issn_l: Optional[str] = None  # primary_location.source.issn_l, as NNNN-NNNN
+    work_type: Optional[str] = None  # work `type` (article, review, preprint, ...)
+    is_oa: Optional[bool] = None  # open_access.is_oa
+    cited_by_count: Optional[int] = None
+    has_fulltext: Optional[bool] = None  # has_content.grobid_xml (downloadable TEI XML)
+
+
+class VenueRanking(BaseModel):
+    """SCImago journal ranking matched by code from a local CSV (never from the LLM)."""
+
+    sjr_quartile: Optional[str] = None  # Q1..Q4
+    sjr_year: Optional[int] = None
+    sjr_title: Optional[str] = None
 
 
 class PaperAssessment(BaseModel):
@@ -101,6 +121,7 @@ class PaperAssessment(BaseModel):
     label: RelevanceLabel
     reason: str = Field(min_length=5, max_length=600)
     confidence: Confidence = "medium"
+    paper_type: PaperType = "other"
 
 
 class SelectedPaper(BaseModel):
@@ -110,6 +131,8 @@ class SelectedPaper(BaseModel):
     label: RelevanceLabel
     reason: str
     confidence: Confidence = "medium"
+    paper_type: PaperType = "other"
+    ranking: Optional[VenueRanking] = None  # None = journal not found in SCImago / rankings disabled
 
 
 class StepMetrics(BaseModel):
@@ -184,6 +207,8 @@ class ScreenedEntry(BaseModel):
     confidence: Optional[Confidence] = None
     found_by_step: int = 0
     found_via: Literal["search", "related"] = "search"
+    paper_type: Optional[PaperType] = None  # None when never screened
+    ranking: Optional[VenueRanking] = None
 
 
 class Funnel(BaseModel):
@@ -198,6 +223,90 @@ class Funnel(BaseModel):
     screened: int = 0
     selected: int = 0
     unscreened: int = 0  # unique_found - screened (added later; older results do not have it)
+
+
+class ResultGroups(BaseModel):
+    """Selected paper ids grouped by code (no LLM): by paper type, venue type and SJR quartile."""
+
+    by_type: Dict[str, List[str]] = Field(default_factory=dict)
+    by_venue_type: Dict[str, List[str]] = Field(default_factory=dict)  # "unknown" when OpenAlex has none
+    by_quartile: Dict[str, List[str]] = Field(default_factory=dict)  # Q1..Q4 or "Unranked"
+
+
+class CardField(BaseModel):
+    """One field of a paper card. `verified` is set by code: True when evidence_quote was found in the source
+    text, False when it was not (text then replaced by a fixed message), None for "not_stated"."""
+
+    text: str
+    evidence_quote: Optional[str] = None
+    verified: Optional[bool] = None
+
+
+class PaperCard(BaseModel):
+    """Structured summary of one selected paper (role extractor), checked against its source text by code."""
+
+    paper_id: str
+    source: Literal["fulltext", "abstract", "none"]
+    problem: CardField
+    technique: CardField
+    results: CardField
+    compared_against: CardField
+    data: CardField
+    limitations: CardField
+    fallback_reason: Optional[str] = None  # why full text was not used (disabled, no_fulltext, run_limit, ...)
+
+
+class FulltextStats(BaseModel):
+    """Full-text fetching for one run (code only)."""
+
+    enabled: bool = False
+    attempted: int = 0  # downloads tried (each one is billed by OpenAlex)
+    fetched: int = 0  # downloads that produced usable text
+    cached: int = 0  # served from the in-memory cache, no download
+    fallback: int = 0  # papers that used the abstract (or nothing) instead
+    reasons: Dict[str, int] = Field(default_factory=dict)  # fallback reason -> count
+
+
+class StageInfo(BaseModel):
+    """One post-research pipeline stage. A failing stage degrades the result, it never fails it."""
+
+    name: str
+    status: Literal["done", "skipped", "degraded", "error"]
+    detail: Dict[str, Any] = Field(default_factory=dict)
+
+
+class GapEvidence(BaseModel):
+    """A paper found while verifying a gap. Metadata from OpenAlex; judgement/reason from the model."""
+
+    paper_id: str
+    title: str
+    year: Optional[int] = None
+    doi: Optional[str] = None
+    source_url: str
+    judgement: Literal["yes", "partly"]
+    reason: str = ""
+
+
+class GapVerification(BaseModel):
+    """Result of POST /api/runs/{run_id}/gaps/{gap_id}/verify. The verdict is computed by code."""
+
+    verdict: Literal["likely_already_studied", "partially_studied", "not_found_in_openalex"]
+    queries: List[str] = Field(default_factory=list)
+    checked: int = 0  # candidate papers judged by the model
+    counts: Dict[str, int] = Field(default_factory=dict)  # yes / partly / no
+    evidence: List[GapEvidence] = Field(default_factory=list)
+    verified_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.timezone.utc))
+
+
+class ResearchGap(BaseModel):
+    """A possible research gap proposed by the model (role gap_analyst). Speculative until verified."""
+
+    gap_id: str  # G1, G2, G3 (assigned by code)
+    title: str
+    description: str
+    based_on: List[str] = Field(default_factory=list)  # paper ids of this run only (checked by code)
+    search_queries: List[str] = Field(default_factory=list)
+    verification: Optional[GapVerification] = None
 
 
 class ResearchResult(BaseModel):
@@ -224,3 +333,11 @@ class ResearchResult(BaseModel):
     screened: List[ScreenedEntry] = Field(default_factory=list)
     model_version: Optional[str] = None  # model version reported by the API (last value seen)
     models_tried: List[str] = Field(default_factory=list)  # model fallback: all models attempted; last = `model`
+    groups: Optional[ResultGroups] = None
+    cards: List[PaperCard] = Field(default_factory=list)  # empty unless the chat/job pipeline ran
+    fulltext_stats: Optional[FulltextStats] = None
+    stages: List[StageInfo] = Field(default_factory=list)
+    llm_calls_by_role: Dict[str, int] = Field(default_factory=dict)
+    gaps: List[ResearchGap] = Field(default_factory=list)
+    gaps_disclaimer: Optional[str] = None  # fixed text added by code whenever gaps are shown
+    gap_verifications_used: int = 0

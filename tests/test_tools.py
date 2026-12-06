@@ -282,7 +282,8 @@ def test_export_csv(tmp_path):
     with path.open(encoding="utf-8-sig", newline="") as fh:
         rows = list(csv.reader(fh))
     assert rows[0] == CSV_HEADER == [
-        "Title", "Authors", "Year", "DOI", "Source URL", "Abstract", "Relevance", "Relevance Reason", "Confidence"
+        "Title", "Authors", "Year", "DOI", "Source URL", "Abstract", "Relevance", "Relevance Reason", "Confidence",
+        "Paper Type",
     ]
     assert rows[1][0] == "Nghiên cứu về học tập thích ứng"
     assert rows[1][1] == "Nguyễn Văn An; Trần Thị Bình"

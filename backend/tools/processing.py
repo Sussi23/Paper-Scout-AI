@@ -68,6 +68,63 @@ def _landing_page(location: Any) -> Optional[str]:
     return None
 
 
+_ISSN = re.compile(r"^(\d{4})-?(\d{3}[\dX])$")
+
+
+def normalize_issn(raw: Any) -> Optional[str]:
+    """`12345678` / `1234-5678` / `1234-567x` -> `1234-5678` / `1234-567X`; None if not an ISSN."""
+    if not isinstance(raw, str):
+        return None
+    match = _ISSN.match(raw.strip().upper())
+    return f"{match.group(1)}-{match.group(2)}" if match else None
+
+
+def _clean_str(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        return text or None
+    return None
+
+
+def _opt_bool(value: Any) -> Optional[bool]:
+    return value if isinstance(value, bool) else None
+
+
+def venue_fields(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Optional venue/access fields from a raw OpenAlex work (None when absent or malformed).
+
+    Field names follow the OpenAlex work object: primary_location.source.{display_name, type, issn_l,
+    host_organization_name}, type, open_access.is_oa, cited_by_count, has_content.grobid_xml, content_urls.
+    """
+    location = raw.get("primary_location")
+    source = location.get("source") if isinstance(location, dict) else None
+    source = source if isinstance(source, dict) else {}
+    venue_type = _clean_str(source.get("type"))
+    open_access = raw.get("open_access") if isinstance(raw.get("open_access"), dict) else {}
+    is_oa = _opt_bool(open_access.get("is_oa"))
+    if is_oa is None and isinstance(location, dict):
+        is_oa = _opt_bool(location.get("is_oa"))
+    cited = raw.get("cited_by_count")
+    cited = cited if isinstance(cited, int) and not isinstance(cited, bool) and cited >= 0 else None
+    has_content = raw.get("has_content")
+    content_urls = raw.get("content_urls")
+    has_fulltext: Optional[bool] = None
+    if isinstance(has_content, dict):
+        has_fulltext = has_content.get("grobid_xml") is True
+    if isinstance(content_urls, dict) and isinstance(content_urls.get("grobid_xml"), str) and content_urls["grobid_xml"]:
+        has_fulltext = True
+    return {
+        "venue_name": _clean_str(source.get("display_name")),
+        "venue_type": venue_type.lower() if venue_type else None,
+        "publisher": _clean_str(source.get("host_organization_name")),
+        "issn_l": normalize_issn(source.get("issn_l")),
+        "work_type": _clean_str(raw.get("type")),
+        "is_oa": is_oa,
+        "cited_by_count": cited,
+        "has_fulltext": has_fulltext,
+    }
+
+
 def normalize_openalex_work(raw: Any) -> Optional[PaperMetadata]:
     """Convert one OpenAlex work object into PaperMetadata, or None if it lacks an id or a title."""
     if not isinstance(raw, dict):
@@ -108,6 +165,7 @@ def normalize_openalex_work(raw: Any) -> Optional[PaperMetadata]:
         doi=doi,
         source_url=source_url,
         abstract=reconstruct_abstract(raw.get("abstract_inverted_index")),
+        **venue_fields(raw),
     )
 
 

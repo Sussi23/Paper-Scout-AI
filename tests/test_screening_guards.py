@@ -175,7 +175,8 @@ def test_selected_ranking_and_csv_confidence(settings, tmp_path):
     path = export_csv(result, tmp_path / "r.csv")
     with path.open(encoding="utf-8-sig", newline="") as fh:
         rows = list(csv.reader(fh))
-    assert rows[0][-1] == "Confidence" and [r[-1] for r in rows[1:]] == ["high", "medium", "low", "high", "high"]
+    assert rows[0][-2] == "Confidence" and [r[-2] for r in rows[1:]] == ["high", "medium", "low", "high", "high"]
+    assert rows[0][-1] == "Paper Type" and {r[-1] for r in rows[1:]} == {"other"}  # not given -> "other"
 
 
 # ----- A4 years -----------------------------------------------------------------------------------

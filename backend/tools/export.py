@@ -7,7 +7,8 @@ from typing import Union
 
 from backend.agent.schemas import ResearchResult
 
-CSV_HEADER = ["Title", "Authors", "Year", "DOI", "Source URL", "Abstract", "Relevance", "Relevance Reason", "Confidence"]
+CSV_HEADER = ["Title", "Authors", "Year", "DOI", "Source URL", "Abstract", "Relevance", "Relevance Reason", "Confidence",
+              "Paper Type"]  # new columns are only ever appended at the end
 
 
 def _cell(value: object) -> str:
@@ -34,6 +35,7 @@ def export_csv(result: ResearchResult, path: Union[str, Path]) -> Path:
                     item.label.value,
                     _cell(item.reason),
                     _cell(item.confidence),
+                    _cell(item.paper_type),
                 ]
             )
     return out

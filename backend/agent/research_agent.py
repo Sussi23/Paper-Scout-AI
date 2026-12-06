@@ -8,7 +8,9 @@ from typing import Any, Dict, List, Optional
 
 from google.genai import types
 
+from backend.agent.budget import LLMBudget, shared_budget
 from backend.agent.instructions import build_system_instruction, load_criteria, task_message
+from backend.agent.roles import RoleLLM
 from backend.agent.llm import GeminiClient, LLMClient, LLMError
 from backend.agent.run_logger import EventCallback, RunLogger
 from backend.agent.schemas import (
@@ -16,6 +18,7 @@ from backend.agent.schemas import (
     RelevanceLabel,
     ResearchRequest,
     ResearchResult,
+    ResultGroups,
     ScreenedEntry,
     ScreenedPaper,
     SelectedPaper,
@@ -23,9 +26,12 @@ from backend.agent.schemas import (
 from backend.agent.state import RunState
 from backend.agent.tool_registry import ToolRegistry
 from backend.config import Settings, load_settings
+from backend.tools.rankings import UNRANKED, Rankings, load_rankings
 from backend.tools.search import OpenAlexClient, SearchBackend
 
 logger = logging.getLogger(__name__)
+
+MAX_SCREENING_REJECTIONS = 2  # circuit breaker: consecutive record_screening calls with 0 accepted
 
 NUDGE_TEXT = (
     "You answered without calling a tool. Either continue (search_papers / find_related_papers / "
@@ -39,6 +45,8 @@ _MESSAGES = {
         "partial": "Chỉ tìm được {relevant}/{target} bài Relevant sau {searches} lượt tìm (có {possibly} bài Possibly Relevant).",
         "no_search": "Không có lượt tìm nào thành công, chưa có kết quả nào.",
         "llm": "Gemini gặp sự cố ({detail}); đã dừng sớm. Hiện có {relevant}/{target} bài Relevant.",
+        "screening": "Đã dừng: model gửi kết quả sàng lọc không hợp lệ {n} lần liên tiếp (không bài nào được ghi nhận). "
+                     "Hiện có {relevant}/{target} bài Relevant.",
     },
     "en": {
         "completed": "Found {relevant}/{target} Relevant papers after {searches} searches.",
@@ -46,6 +54,8 @@ _MESSAGES = {
         "partial": "Only {relevant}/{target} Relevant papers found after {searches} searches ({possibly} Possibly Relevant).",
         "no_search": "No search succeeded, so there are no results.",
         "llm": "Gemini failed ({detail}); stopped early. Currently {relevant}/{target} Relevant papers.",
+        "screening": "Stopped: the model sent invalid screening results {n} times in a row (no paper was accepted). "
+                     "Currently {relevant}/{target} Relevant papers.",
     },
 }
 
@@ -76,8 +86,9 @@ def build_screened_papers(state: RunState, selected_ids: List[str]) -> List[Scre
     return papers
 
 
-def build_screened(state: RunState) -> List[ScreenedEntry]:
+def build_screened(state: RunState, rankings: Optional[Rankings] = None) -> List[ScreenedEntry]:
     """Every registry paper with full metadata (incl. abstract), screened or not, in discovery order."""
+    rankings = rankings or Rankings.disabled()
     entries = []
     for pid, meta in state.registry.items():
         assessment = state.assessments.get(pid)
@@ -89,8 +100,22 @@ def build_screened(state: RunState) -> List[ScreenedEntry]:
             confidence=assessment.confidence if assessment else None,
             found_by_step=origin.step if origin else 0,
             found_via="related" if origin and origin.tool == "find_related_papers" else "search",
+            paper_type=assessment.paper_type if assessment else None,
+            ranking=rankings.lookup(meta),
         ))
     return entries
+
+
+def build_groups(selected: List[SelectedPaper]) -> ResultGroups:
+    """Group the selected paper ids by paper type, venue type and SJR quartile (code only, order kept)."""
+    groups = ResultGroups()
+    for item in selected:
+        pid = item.metadata.paper_id
+        quartile = item.ranking.sjr_quartile if item.ranking and item.ranking.sjr_quartile else UNRANKED
+        groups.by_type.setdefault(item.paper_type, []).append(pid)
+        groups.by_venue_type.setdefault(item.metadata.venue_type or "unknown", []).append(pid)
+        groups.by_quartile.setdefault(quartile, []).append(pid)
+    return groups
 
 
 def build_funnel(state: RunState, selected_ids: List[str]) -> Funnel:
@@ -109,8 +134,11 @@ def build_funnel(state: RunState, selected_ids: List[str]) -> Funnel:
     )
 
 
-def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime] = None) -> ResearchResult:
+def build_result(
+    state: RunState, model: str, finished_at: Optional[dt.datetime] = None, rankings: Optional[Rankings] = None
+) -> ResearchResult:
     """Compute the final result. Status and metadata come from code and the registry, not the model."""
+    rankings = rankings or Rankings.disabled()
     request = state.request
     counts = state.label_counts()
     relevant = counts[RelevanceLabel.RELEVANT.value]
@@ -122,13 +150,18 @@ def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime]
             label=state.assessments[pid].label,
             reason=state.assessments[pid].reason,
             confidence=state.assessments[pid].confidence,
+            paper_type=state.assessments[pid].paper_type,
+            ranking=rankings.lookup(state.registry[pid]),
         )
         for pid in ids
     ]
     msgs = _MESSAGES[request.language]
     fmt = dict(relevant=relevant, target=request.num_papers, searches=state.searches_used, possibly=possibly)
     llm_failed = state.terminated_by == "llm_error"
-    if llm_failed:
+    if state.terminated_by == "screening_rejected":
+        status = "partial" if ids else "error"
+        message = msgs["screening"].format(n=MAX_SCREENING_REJECTIONS, **fmt)
+    elif llm_failed:
         status = "error"
         message = msgs["llm"].format(detail=state.errors[-1] if state.errors else "unknown", **fmt)
     elif state.successful_searches == 0:
@@ -156,9 +189,10 @@ def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime]
         finished_at=finished_at or dt.datetime.now(dt.timezone.utc),
         screened_papers=build_screened_papers(state, ids),
         funnel=build_funnel(state, ids),
-        screened=build_screened(state),
+        screened=build_screened(state, rankings),
         model_version=state.model_version,
         models_tried=list(state.models_tried),
+        groups=build_groups(selected),
     )
 
 
@@ -228,7 +262,23 @@ def _agent_loop(
         for call in calls:  # parallel calls: handled in order, one response per call
             result: Dict[str, Any] = registry.dispatch(call, state, step, log)
             response_parts.append(types.Part.from_function_response(name=call.name or "", response=result))
+            if call.name == "record_screening":
+                entry = state.tool_history[-1]
+                if entry.status == "rejected":  # rejected = not a single assessment was accepted
+                    state.screening_rejections_in_a_row += 1
+                else:
+                    state.screening_rejections_in_a_row = 0
         contents.append(types.Content(role="user", parts=response_parts))
+
+        if state.screening_rejections_in_a_row >= MAX_SCREENING_REJECTIONS:
+            last = state.tool_history[-1]
+            state.errors.append(
+                f"SCREENING_REJECTED: record_screening was rejected {state.screening_rejections_in_a_row} times in a row "
+                f"with 0 papers accepted (last: {last.error_code}); the run was stopped to avoid wasting model calls."
+            )
+            log.guard("SCREENING_REJECTED", step, rejections=state.screening_rejections_in_a_row, last_code=last.error_code)
+            state.terminated_by = "screening_rejected"
+            return None
 
         if state.finished:
             state.terminated_by = "model_finish"
@@ -247,8 +297,12 @@ def run_research(
     search_backend: Optional[SearchBackend] = None,
     settings: Optional[Settings] = None,
     on_event: Optional[EventCallback] = None,
+    budget: Optional[LLMBudget] = None,
+    role_counts: Optional[Dict[str, int]] = None,
 ) -> ResearchResult:
     """Run one research request end to end and return the result (never raises for tool/LLM failures).
+
+    Every model call goes through the daily `budget` (role "searcher") and is logged as "llm_call".
 
     Model fallback: if the model runs out of quota (LLM_QUOTA) and the client supports `advance_model()`
     with another model available, the attempt is discarded and the run restarts from scratch with the next
@@ -260,6 +314,9 @@ def run_research(
     llm, backend = _build_defaults(settings, llm, search_backend)
     run_id = uuid.uuid4().hex[:12]
     log = RunLogger(run_id, settings.log_dir, settings.secret_values(), on_event)
+    budget = budget if budget is not None else shared_budget(settings.llm_daily_limits)
+    role_counts = role_counts if role_counts is not None else {}
+    llm = RoleLLM(llm, "searcher", budget, log.log, role_counts)
     registry = ToolRegistry(settings, backend)
     model_name = getattr(llm, "model", None) or settings.gemini_model or ""
 
@@ -280,7 +337,7 @@ def run_research(
         state = RunState(request=request, settings=settings, run_id=run_id, started_at=started_at)
         state.models_tried = list(models_tried)
         error = _agent_loop(state, llm, registry, system_instruction, log, current_step)
-        if error is None or error.code != "LLM_QUOTA" or not hasattr(llm, "advance_model"):
+        if error is None or error.code not in ("LLM_QUOTA", "QUOTA_EXHAUSTED") or not hasattr(llm, "advance_model"):
             break
         next_model = llm.advance_model(daily_quota=getattr(error, "daily_quota", False))
         if not next_model:
@@ -292,9 +349,12 @@ def run_research(
 
     if hasattr(llm, "set_retry_listener"):
         llm.set_retry_listener(None)  # do not log into this run's file from a later run
+    llm.detach()
     if owns_backend and hasattr(backend, "close"):
         backend.close()
-    result = build_result(state, model_name)
+    rankings = load_rankings(settings.scimago_path)
+    result = build_result(state, model_name, rankings=rankings)
+    result.llm_calls_by_role = dict(role_counts)
     log.log("run_finished", None, status=result.status, terminated_by=result.terminated_by,
             relevant=result.label_counts.get(RelevanceLabel.RELEVANT.value, 0), searches_used=result.searches_used,
             model=model_name, models_tried=models_tried)
