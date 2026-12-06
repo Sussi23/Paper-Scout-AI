@@ -108,6 +108,7 @@ def get_pipeline_fn() -> PipelineFn:
 
 class MessageBody(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
+    skip_clarify: bool = False  # user explicitly wants a plan now (no clarifying question on the first turn)
 
     @field_validator("text", mode="before")
     @classmethod
@@ -445,7 +446,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         except ConfigError as exc:
             return _error(503, f"Server configuration incomplete: {exc}", code="CONFIG_INCOMPLETE")
         try:
-            reply = Planner(llm, current.max_clarify_turns).reply(history, body.text, current_plan, clarify_turns)
+            first_turn = not any(m.get("role") == "assistant" for m in history)
+            reply = Planner(llm, current.max_clarify_turns).reply(
+                history, body.text, current_plan, clarify_turns, first_turn=first_turn, skip_clarify=body.skip_clarify)
         except QuotaExhausted as exc:
             return quota_response(exc)
         except LLMError as exc:

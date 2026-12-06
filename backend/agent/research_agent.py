@@ -31,6 +31,8 @@ from backend.tools.search import OpenAlexClient, SearchBackend
 
 logger = logging.getLogger(__name__)
 
+MAX_SCREENING_REJECTIONS = 2  # circuit breaker: consecutive record_screening calls with 0 accepted
+
 NUDGE_TEXT = (
     "You answered without calling a tool. Either continue (search_papers / find_related_papers / "
     "record_screening) or call finish_research if you are done."
@@ -43,6 +45,8 @@ _MESSAGES = {
         "partial": "Chỉ tìm được {relevant}/{target} bài Relevant sau {searches} lượt tìm (có {possibly} bài Possibly Relevant).",
         "no_search": "Không có lượt tìm nào thành công, chưa có kết quả nào.",
         "llm": "Gemini gặp sự cố ({detail}); đã dừng sớm. Hiện có {relevant}/{target} bài Relevant.",
+        "screening": "Đã dừng: model gửi kết quả sàng lọc không hợp lệ {n} lần liên tiếp (không bài nào được ghi nhận). "
+                     "Hiện có {relevant}/{target} bài Relevant.",
     },
     "en": {
         "completed": "Found {relevant}/{target} Relevant papers after {searches} searches.",
@@ -50,6 +54,8 @@ _MESSAGES = {
         "partial": "Only {relevant}/{target} Relevant papers found after {searches} searches ({possibly} Possibly Relevant).",
         "no_search": "No search succeeded, so there are no results.",
         "llm": "Gemini failed ({detail}); stopped early. Currently {relevant}/{target} Relevant papers.",
+        "screening": "Stopped: the model sent invalid screening results {n} times in a row (no paper was accepted). "
+                     "Currently {relevant}/{target} Relevant papers.",
     },
 }
 
@@ -152,7 +158,10 @@ def build_result(
     msgs = _MESSAGES[request.language]
     fmt = dict(relevant=relevant, target=request.num_papers, searches=state.searches_used, possibly=possibly)
     llm_failed = state.terminated_by == "llm_error"
-    if llm_failed:
+    if state.terminated_by == "screening_rejected":
+        status = "partial" if ids else "error"
+        message = msgs["screening"].format(n=MAX_SCREENING_REJECTIONS, **fmt)
+    elif llm_failed:
         status = "error"
         message = msgs["llm"].format(detail=state.errors[-1] if state.errors else "unknown", **fmt)
     elif state.successful_searches == 0:
@@ -253,7 +262,23 @@ def _agent_loop(
         for call in calls:  # parallel calls: handled in order, one response per call
             result: Dict[str, Any] = registry.dispatch(call, state, step, log)
             response_parts.append(types.Part.from_function_response(name=call.name or "", response=result))
+            if call.name == "record_screening":
+                entry = state.tool_history[-1]
+                if entry.status == "rejected":  # rejected = not a single assessment was accepted
+                    state.screening_rejections_in_a_row += 1
+                else:
+                    state.screening_rejections_in_a_row = 0
         contents.append(types.Content(role="user", parts=response_parts))
+
+        if state.screening_rejections_in_a_row >= MAX_SCREENING_REJECTIONS:
+            last = state.tool_history[-1]
+            state.errors.append(
+                f"SCREENING_REJECTED: record_screening was rejected {state.screening_rejections_in_a_row} times in a row "
+                f"with 0 papers accepted (last: {last.error_code}); the run was stopped to avoid wasting model calls."
+            )
+            log.guard("SCREENING_REJECTED", step, rejections=state.screening_rejections_in_a_row, last_code=last.error_code)
+            state.terminated_by = "screening_rejected"
+            return None
 
         if state.finished:
             state.terminated_by = "model_finish"

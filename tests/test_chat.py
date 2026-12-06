@@ -18,7 +18,7 @@ from tests.fakes import FakeLLM, fc, tool_responses, turn
 
 PLAN = {
     "research_problem": "Phát hiện bệnh trên lá lúa bằng học sâu",
-    "purpose": "tìm phương pháp",
+    "purpose": "find_methods",
     "core_concepts": ["deep learning", "rice leaf disease"],
     "search_angles": ["rice leaf disease detection deep learning", "CNN plant disease"],
     "inclusion_criteria": ["có đánh giá thực nghiệm"],
@@ -27,8 +27,11 @@ PLAN = {
 }
 
 
-def propose(plan=PLAN):
-    return turn(fc("propose_plan", plan=plan))
+CLEAR = {"has_specific_problem": True, "has_purpose": True, "has_context": True}
+
+
+def propose(plan=PLAN, clarity=CLEAR):
+    return turn(fc("propose_plan", plan=plan, clarity=clarity))
 
 
 def ask(question="Bạn quan tâm loại dữ liệu nào?"):
@@ -49,8 +52,9 @@ class Harness:
         self.requests.append(request)
         return make_result([make_selected("W1", "Paper")], run_id=uuid.uuid4().hex[:12], request=request)
 
-    def say(self, text: str, **headers: str):
-        return self.client.post(f"/api/chat/sessions/{self.sid}/messages", json={"text": text}, headers=headers)
+    def say(self, text: str, skip_clarify=None, **headers: str):
+        body = {"text": text} if skip_clarify is None else {"text": text, "skip_clarify": skip_clarify}
+        return self.client.post(f"/api/chat/sessions/{self.sid}/messages", json=body, headers=headers)
 
     def session(self) -> Dict[str, Any]:
         return self.client.get(f"/api/chat/sessions/{self.sid}").json()
@@ -189,3 +193,73 @@ def test_plan_to_request_criteria_and_hints(settings):
     request = plan_to_request(ResearchPlan.model_validate(PLAN))
     text = task_message(request, settings)
     assert "core concepts: deep learning, rice leaf disease" in text and "CNN plant disease" in text
+
+
+# ----- clarify-first (code-enforced) and purpose enum ----------------------------------------------------
+VAGUE = {"has_specific_problem": False, "has_purpose": False, "has_context": True}
+
+
+def test_vague_first_message_plan_is_rejected_and_model_asks(settings):
+    h = Harness(settings, [propose(clarity=VAGUE), ask("Bạn muốn tìm phương pháp hay bộ dữ liệu?")])
+    body = h.say("tôi muốn tìm bài về phát hiện rửa tiền trên blockchain").json()
+    assert body["state"] == "clarifying" and body["assistant_message"]["kind"] == "question"
+    assert body["pending_plan"] is None
+    rejected = tool_responses(h.llm.requests[1])[0]
+    assert rejected["code"] == "CLARIFY_FIRST" and "exactly one question" in rejected["message"]
+    assert "the specific research problem" in rejected["message"]  # first missing item
+
+
+def test_model_insisting_on_a_plan_gets_a_code_question(settings):
+    h = Harness(settings, [propose(clarity=VAGUE), propose(clarity=VAGUE)])
+    body = h.say("tôi muốn tìm bài về blockchain").json()
+    assert body["assistant_message"]["kind"] == "question" and body["state"] == "clarifying"
+    assert body["assistant_message"]["content"].startswith("Bạn có thể mô tả cụ thể hơn")
+    assert h.session()["pending_plan"] is None
+
+
+def test_missing_clarity_flags_count_as_unclear_on_first_turn(settings):
+    h = Harness(settings, [turn(fc("propose_plan", plan=PLAN)), ask()])
+    assert h.say("AI").json()["assistant_message"]["kind"] == "question"
+    assert tool_responses(h.llm.requests[1])[0]["code"] == "CLARIFY_FIRST"
+
+
+def test_clear_first_message_with_all_flags_gets_plan(settings):
+    h = Harness(settings, [propose()])
+    body = h.say("Tôi muốn tìm các phương pháp học sâu phát hiện bệnh lá lúa từ ảnh, 2019-2024.").json()
+    assert body["state"] == "plan_proposed" and body["pending_plan"]["purpose"] == "find_methods"
+    prompt = h.llm.requests[0][0].parts[0].text
+    assert prompt.startswith("SESSION LANGUAGE: Vietnamese (vi).") and "first message of the session" in prompt
+
+
+def test_skip_clarify_allows_an_immediate_plan(settings):
+    h = Harness(settings, [propose(clarity=VAGUE)])
+    body = h.say("blockchain AML", skip_clarify=True).json()
+    assert body["state"] == "plan_proposed"
+    assert "skip clarifying questions" in h.llm.requests[0][0].parts[0].text
+
+
+def test_after_the_first_turn_flags_are_not_enforced(settings):
+    h = Harness(settings, [ask(), propose(clarity=VAGUE)])
+    h.say("tôi muốn tìm bài về blockchain")
+    assert h.say("về rửa tiền").json()["state"] == "plan_proposed"
+    assert "SESSION LANGUAGE: Vietnamese" in h.llm.requests[1][0].parts[0].text
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("find_methods", "find_methods"), ("Find Methods", "find_methods"), ("compare-approaches", "compare_approaches"),
+    ("tìm phương pháp", "other"), ("", "other"), (None, "other"), (5, "other"),
+])
+def test_purpose_enum_invalid_becomes_other(raw, expected):
+    plan = ResearchPlan.model_validate({**PLAN, "purpose": raw})
+    assert plan.purpose == expected
+    if expected == "find_methods":
+        assert compose_criteria(plan).startswith("Purpose: find methods")
+
+
+def test_session_language_comes_from_first_user_message():
+    from backend.agent.planner import session_language
+
+    history = [{"role": "user", "kind": "text", "content": "tôi muốn tìm bài về rửa tiền"},
+               {"role": "assistant", "kind": "question", "content": "?"}]
+    assert session_language(history, "graph neural networks please") == "vi"
+    assert session_language([], "graph neural networks") == "en"

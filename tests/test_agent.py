@@ -219,11 +219,30 @@ def test_premature_finish_flow(settings):
 
 
 def test_step_cap_terminates(settings):
-    bad = turn(fc("record_screening", rationale="Try.", assessments=[assess("W1", "Relevant")]))
+    # finish is refused while papers are unscreened; two refusals then the step cap ends the run.
+    # (Two rejected record_screening calls would now trip the screening circuit breaker instead.)
+    early = turn(fc("finish_research", reason="Done already."))
     s = settings.model_copy(update={"max_model_steps": 3})
-    result, llm, _, _ = run([SEARCH1, bad, bad], s)
+    result, llm, _, _ = run([SEARCH1, early, early], s)
     assert result.terminated_by == "step_cap" and len(llm.requests) == 3
     assert result.status == "partial"
+
+
+def test_screening_circuit_breaker_stops_after_two_full_rejections(settings):
+    bad = turn(fc("record_screening", rationale="Try.", assessments=[
+        {"paper_id": W(1), "label": "Relevant", "summary": "wrong field name"}]))
+    result, llm, _, _ = run([SEARCH1, bad, bad], settings)  # a 4th model call would exhaust the script
+    assert result.terminated_by == "screening_rejected" and len(llm.requests) == 3
+    assert result.status == "error" and "không hợp lệ 2 lần liên tiếp" in result.message
+    assert any(e.startswith("SCREENING_REJECTED") for e in result.errors)
+
+
+def test_screening_breaker_resets_after_an_accepted_call(settings):
+    bad = turn(fc("record_screening", rationale="Try.", assessments=[{"paper_id": "W404", "label": "Relevant", "reason": "Wrong id."}]))
+    ok_one = turn(fc("record_screening", rationale="Fix.", assessments=[assess(W(1), "Not Relevant")]))
+    s = settings.model_copy(update={"max_model_steps": 5})
+    result, llm, _, _ = run([SEARCH1, bad, ok_one, bad, ok_one], s)
+    assert result.terminated_by == "step_cap" and len(llm.requests) == 5
 
 
 def test_parallel_calls_handled(settings):
