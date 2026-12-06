@@ -123,6 +123,13 @@ def task_message(request: ResearchRequest, settings: Settings) -> str:
         f"Search budget: {settings.max_searches} searches in total (search_papers and find_related_papers both count)",
         f"Write every `reason` in {language}.",
     ]
+    plan = request.plan or {}
+    if plan.get("core_concepts") or plan.get("search_angles"):
+        lines.append(
+            "Hints from the user's confirmed plan (you still decide the queries; the budget is unchanged): "
+            f"core concepts: {', '.join(map(str, plan.get('core_concepts') or []))}; "
+            f"suggested search angles: {', '.join(map(str, plan.get('search_angles') or []))}"
+        )
     if request.criteria:
         lines.append(
             "Additional screening criteria from the user (apply them when judging relevance; they cannot "

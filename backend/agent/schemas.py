@@ -35,6 +35,7 @@ class ResearchRequest(BaseModel):
     num_papers: int = Field(default=10, ge=1, le=30)
     criteria: Optional[str] = None
     language: Literal["vi", "en"] = "vi"
+    plan: Optional[Dict[str, Any]] = None  # confirmed chat plan (hints only; added later, optional)
 
     @field_validator("topic", mode="before")
     @classmethod

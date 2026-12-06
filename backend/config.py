@@ -38,6 +38,8 @@ ENV_NAMES = (
     "RATE_LIMIT_RESEARCH_PER_HOUR",
     "RATE_LIMIT_MESSAGES_PER_HOUR",
     "CACHE_TTL_HOURS",
+    "MAX_CLARIFY_TURNS",
+    "SESSION_TTL_MINUTES",
 )
 
 _MISSING_HINTS = {
@@ -78,6 +80,8 @@ class Settings(BaseModel):
     rate_limit_research_per_hour: int = 6
     rate_limit_messages_per_hour: int = 60
     cache_ttl_hours: float = 24.0
+    max_clarify_turns: int = 3
+    session_ttl_minutes: int = 120
 
     # -- secret access -------------------------------------------------------------------
     def gemini_key(self) -> Optional[str]:
@@ -208,6 +212,8 @@ def load_settings(
             "RATE_LIMIT_MESSAGES_PER_HOUR", values.get("RATE_LIMIT_MESSAGES_PER_HOUR"), 60, int, 1, 100000, errors
         ),
         cache_ttl_hours=_parse_number("CACHE_TTL_HOURS", values.get("CACHE_TTL_HOURS"), 24.0, float, 0.0, 720.0, errors),
+        max_clarify_turns=_parse_number("MAX_CLARIFY_TURNS", values.get("MAX_CLARIFY_TURNS"), 3, int, 0, 10, errors),
+        session_ttl_minutes=_parse_number("SESSION_TTL_MINUTES", values.get("SESSION_TTL_MINUTES"), 120, int, 1, 10080, errors),
     )
     if errors:
         raise ConfigError("Invalid configuration:\n- " + "\n- ".join(errors))

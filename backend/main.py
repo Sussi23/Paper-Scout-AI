@@ -10,15 +10,21 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from fastapi import Depends, FastAPI, Path as PathParam, Query, Request
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from backend.agent.budget import QuotaExhausted, shared_budget
+from backend.agent.llm import GeminiClient, LLMError
+from backend.agent.planner import Planner, ResearchPlan, plan_to_request
+from backend.agent.roles import RoleLLM
+from backend.agent.run_logger import RunLogger
 from backend.agent.research_agent import run_research
 from backend.agent.schemas import ResearchRequest, ResearchResult
 from backend.config import ConfigError, Settings, load_settings
 from backend.jobs import FINAL, Job, JobContext, JobManager, RateLimiter, ResultCache, cache_key
+from backend.sessions import Session, SessionStore
 from backend.tools.export import export_csv
 
 logger = logging.getLogger(__name__)
@@ -40,6 +46,38 @@ def get_settings(request: Request) -> Settings:
 def get_research_fn() -> ResearchFn:
     """The function that runs one research request. Tests override this with a fake."""
     return run_research
+
+
+LLMFactory = Callable[[str, Settings], Any]
+
+
+def default_llm_factory(role: str, settings: Settings) -> Any:
+    """A Gemini client for one role (main model + fallbacks). Each role gets its own conversation."""
+    settings.require_ready()
+    return GeminiClient(
+        settings.gemini_key() or "", settings.gemini_model or "", temperature=settings.gemini_temperature,
+        min_interval_seconds=settings.gemini_min_interval_seconds, secrets=settings.secret_values(),
+        fallback_models=settings.gemini_fallback_models,
+    )
+
+
+def get_llm_factory() -> LLMFactory:
+    """Builds the LLM client for a role. Tests override this with fakes."""
+    return default_llm_factory
+
+
+class MessageBody(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def _strip(cls, v: Any) -> Any:
+        return v.strip() if isinstance(v, str) else v
+
+
+class ConfirmBody(BaseModel):
+    plan_version: int
+    plan_overrides: Optional[Dict[str, Any]] = None
 
 
 def _run_dir(settings: Settings, run_id: str) -> Path:
@@ -134,6 +172,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.research_limiter = RateLimiter(settings.rate_limit_research_per_hour)
     app.state.message_limiter = RateLimiter(settings.rate_limit_messages_per_hour)
     app.state.cache = ResultCache(settings.cache_ttl_hours)
+    app.state.sessions = SessionStore(settings.session_ttl_minutes, persist_dir=settings.runs_dir / "sessions")
 
     app.add_middleware(
         CORSMiddleware,
@@ -247,6 +286,144 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"})
+
+    # --- chat sessions (planner) --------------------------------------------------------------------
+    def _session_or_404(request: Request, session_id: str):
+        session = request.app.state.sessions.get(session_id)
+        if session is None:
+            return None, _error(404, "Chat session not found or expired.", code="SESSION_NOT_FOUND")
+        _reconcile(request.app, session)
+        return session, None
+
+    def _reconcile(app_: FastAPI, session: Session) -> None:
+        """Bring a running session up to date with its job (covers cache hits and job errors)."""
+        if session.state != "running" or not session.job_id:
+            return
+        job = app_.state.jobs.get(session.job_id)
+        if job is None:
+            session.state = "error"
+            session.add("assistant", "status", "The research job was lost (the server restarted). Please confirm the plan again.")
+        elif job.status == "done":
+            _finish_session(app_, session, job.result_run_id)
+        elif job.status == "error":
+            session.state = "error"
+            session.add("assistant", "status", job.error or "The research job failed.")
+        app_.state.sessions.save(session)
+
+    def _finish_session(app_: FastAPI, session: Session, run_id: Optional[str]) -> None:
+        if session.state == "done" and session.run_id == run_id:
+            return
+        session.state, session.run_id = "done", run_id
+        summary: Dict[str, Any] = {"run_id": run_id}
+        path = app_.state.settings.runs_dir / (run_id or "-") / "result.json"
+        if run_id and path.is_file():
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            summary.update(status=saved.get("status"), message=saved.get("message"),
+                           label_counts=saved.get("label_counts"), selected=len(saved.get("selected_ids") or []))
+        session.add("assistant", "result_summary", summary)
+
+    @app.post("/api/chat/sessions")
+    def create_session(request: Request) -> Dict[str, Any]:
+        return {"session_id": request.app.state.sessions.create().session_id}
+
+    @app.get("/api/chat/sessions/{session_id}")
+    def get_session(request: Request, session_id: str = PathParam(..., pattern=RUN_ID_PATTERN)):
+        session, missing = _session_or_404(request, session_id)
+        return missing or session.public()
+
+    @app.post("/api/chat/sessions/{session_id}/messages")
+    def post_message(
+        body: MessageBody,
+        request: Request,
+        session_id: str = PathParam(..., pattern=RUN_ID_PATTERN),
+        current: Settings = Depends(get_settings),
+        llm_factory: LLMFactory = Depends(get_llm_factory),
+    ):
+        store: SessionStore = request.app.state.sessions
+        with store.lock():
+            session, missing = _session_or_404(request, session_id)
+            if missing:
+                return missing
+            if session.state == "running":
+                return _error(409, "Research is running for this session; wait for it to finish.", code="SESSION_BUSY")
+            limited = rate_limited(request.app.state.message_limiter, request)
+            if limited is not None:
+                return limited
+            history = list(session.messages)
+            current_plan, clarify_turns = session.pending_plan, session.clarify_turns
+        log = RunLogger(f"chat_{session_id}", current.log_dir, current.secret_values())
+        try:
+            llm = RoleLLM(llm_factory("planner", current), "planner", request.app.state.budget, log.log)
+        except ConfigError as exc:
+            return _error(503, f"Server configuration incomplete: {exc}", code="CONFIG_INCOMPLETE")
+        try:
+            reply = Planner(llm, current.max_clarify_turns).reply(history, body.text, current_plan, clarify_turns)
+        except QuotaExhausted as exc:
+            return quota_response(exc)
+        except LLMError as exc:
+            log.log("planner_error", None, code=exc.code)
+            return _error(503, "The language model is unavailable right now. Please try again shortly.", code="LLM_UNAVAILABLE")
+        finally:
+            llm.detach()
+        with store.lock():
+            session.add("user", "text", body.text)
+            if reply.kind == "plan":
+                session.pending_plan, session.plan_version = reply.content, session.plan_version + 1
+                session.state = "plan_proposed"
+                message = session.add("assistant", "plan", reply.content)
+            elif reply.kind == "question":
+                session.clarify_turns += 1
+                session.state = "plan_proposed" if session.pending_plan else "clarifying"
+                message = session.add("assistant", "question", reply.content)
+            else:
+                session.state = "plan_proposed" if session.pending_plan else "clarifying"
+                message = session.add("assistant", "text", reply.content)
+            log.log("planner_reply", None, kind=reply.kind, error_code=reply.error_code, plan_version=session.plan_version)
+            store.touch(session)
+            return {"assistant_message": message, "state": session.state, "pending_plan": session.pending_plan,
+                    "plan_version": session.plan_version or None}
+
+    @app.post("/api/chat/sessions/{session_id}/confirm")
+    def confirm_plan(
+        body: ConfirmBody,
+        request: Request,
+        session_id: str = PathParam(..., pattern=RUN_ID_PATTERN),
+        current: Settings = Depends(get_settings),
+        run_fn: ResearchFn = Depends(get_research_fn),
+    ):
+        store: SessionStore = request.app.state.sessions
+        with store.lock():
+            session, missing = _session_or_404(request, session_id)
+            if missing:
+                return missing
+            if session.state != "plan_proposed" or not session.pending_plan:
+                return _error(409, "There is no plan waiting for confirmation.", code="NO_PENDING_PLAN")
+            if body.plan_version != session.plan_version:
+                return _error(409, "This plan version is out of date; review the latest plan.",
+                              code="PLAN_VERSION_MISMATCH", plan_version=session.plan_version)
+            try:
+                plan = ResearchPlan.model_validate({**session.pending_plan, **(body.plan_overrides or {})})
+            except ValidationError as exc:
+                return _error(422, "The edited plan is invalid.", code="PLAN_INVALID",
+                              errors=[{"field": ".".join(map(str, e["loc"])), "message": e["msg"]} for e in exc.errors()])
+            limited = rate_limited(request.app.state.research_limiter, request)
+            if limited is not None:
+                return limited
+            app_ = request.app
+
+            def after_run(result: ResearchResult, ctx: JobContext) -> None:
+                with store.lock():
+                    persist_result(current, result)
+                    _finish_session(app_, session, result.run_id)
+                    store.save(session)
+
+            job = start_research_job(app_, plan_to_request(plan), run_fn, current,
+                                     {"plan": plan.model_dump(mode="json")}, kind="chat_research", after_run=after_run)
+            session.pending_plan, session.state, session.job_id = plan.model_dump(mode="json"), "running", job.job_id
+            session.add("assistant", "status", {"job_id": job.job_id, "message": "research_started"})
+            _reconcile(app_, session)
+            store.touch(session)
+            return {"job_id": job.job_id, "status": job.status, "result_run_id": job.result_run_id}
 
     @app.get("/api/usage")
     def usage(request: Request) -> Dict[str, Any]:
