@@ -47,6 +47,24 @@ class FakeOpenAlex:
         ids = [r.rsplit("/", 1)[-1] for r in seed.get("related_works", [])][:limit]
         return [self.by_id[i] for i in ids if i in self.by_id]
 
+    def referenced_works(self, work_id, *, limit):
+        """Fixture stand-in: the seed's related works play the role of its references."""
+        self.calls.append({"op": "references", "work_id": work_id, "limit": limit})
+        if self.fail_with:
+            raise self.fail_with
+        seed = self.by_id.get(work_id) or {}
+        ids = [r.rsplit("/", 1)[-1] for r in seed.get("related_works", [])][:limit]
+        return [self.by_id[i] for i in ids if i in self.by_id]
+
+    def citing_works(self, work_id, *, limit):
+        """Fixture stand-in: works whose related_works contain `work_id` cite it."""
+        self.calls.append({"op": "citing", "work_id": work_id, "limit": limit})
+        if self.fail_with:
+            raise self.fail_with
+        out = [w for w in self.by_id.values()
+               if any(r.rsplit("/", 1)[-1] == work_id for r in w.get("related_works", []))]
+        return out[:limit]
+
 
 # --------------------------------------------------------------------------------------------
 # FakeLLM: scripted model turns

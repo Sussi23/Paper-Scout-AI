@@ -18,7 +18,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from backend.agent.budget import QuotaExhausted, shared_budget
 from backend.agent.llm import GeminiClient, LLMError
 from backend.agent.gaps import verify_gap
-from backend.agent.pipeline import enrich_result
+from backend.agent.paper_chat import MAX_HISTORY, ChatContext, PaperChat
+from backend.agent.pipeline import enrich_result, load_texts
 from backend.agent.planner import Planner, ResearchPlan, plan_to_request
 from backend.agent.roles import RoleLLM
 from backend.agent.run_logger import RunLogger
@@ -34,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 RUN_ID_PATTERN = r"^[a-f0-9]{12}$"
 GAP_ID_PATTERN = r"^G[1-9]$"
+PAPER_ID_PATTERN = r"^W\d{1,12}$"
+MAX_PAPER_QUESTIONS_PER_RUN = 20
+MAX_PAPER_CHAT_KEYS = 5000
 _RUN_ID_RE = re.compile(RUN_ID_PATTERN)
 QUEUE_TIMEOUT_SECONDS = 90.0
 SSE_HEARTBEAT_SECONDS = 15.0
@@ -105,6 +109,16 @@ class MessageBody(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
     @field_validator("text", mode="before")
+    @classmethod
+    def _strip(cls, v: Any) -> Any:
+        return v.strip() if isinstance(v, str) else v
+
+
+class PaperQuestionBody(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    session_id: Optional[str] = Field(default=None, pattern=RUN_ID_PATTERN)  # chat session, if any
+
+    @field_validator("question", mode="before")
     @classmethod
     def _strip(cls, v: Any) -> Any:
         return v.strip() if isinstance(v, str) else v
@@ -230,6 +244,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.sessions = SessionStore(settings.session_ttl_minutes, persist_dir=settings.runs_dir / "sessions")
     app.state.result_lock = threading.Lock()  # read-modify-write of saved results (gap verification)
     app.state.gap_jobs = {}  # (run_id, gap_id) -> job_id of a verification in progress
+    app.state.paper_chats = {}  # (who, run_id, paper_id) -> [{"question", "answer"}] (in memory only)
+    app.state.paper_questions_by_run = {}  # run_id -> questions accepted (in memory only)
+    app.state.paper_question_counts = {}  # (who, run_id, paper_id) -> questions accepted
+    app.state.paper_chat_lock = threading.Lock()
 
     app.add_middleware(
         CORSMiddleware,
@@ -559,6 +577,80 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         job = jobs.submit(body, kind="gap_verify")
         app_.state.gap_jobs[(run_id, gap_id)] = job.job_id
         return {"job_id": job.job_id, "status": job.status, "result_run_id": None}
+
+    # --- paper chat ---------------------------------------------------------------------------------
+    @app.post("/api/runs/{run_id}/papers/{paper_id}/chat")
+    def paper_chat(
+        body: PaperQuestionBody,
+        request: Request,
+        run_id: str = PathParam(..., pattern=RUN_ID_PATTERN),
+        paper_id: str = PathParam(..., pattern=PAPER_ID_PATTERN),
+        current: Settings = Depends(get_settings),
+        llm_factory: LLMFactory = Depends(get_llm_factory),
+        search_factory: SearchFactory = Depends(get_search_factory),
+    ):
+        """Answer one question about one paper of a finished run (synchronous, at most 4 model calls)."""
+        app_ = request.app
+        result = load_result(current, run_id)
+        if result is None:
+            return _error(404, "Run not found.", code="RUN_NOT_FOUND")
+        run_papers = {e.metadata.paper_id: e.metadata for e in result.screened}
+        run_papers.update({s.metadata.paper_id: s.metadata for s in result.selected})
+        if paper_id not in run_papers:
+            return _error(404, "This paper is not part of the run.", code="PAPER_NOT_IN_RUN")
+        who = body.session_id or client_ip(request)
+        key = (who, run_id, paper_id)
+        with app_.state.paper_chat_lock:
+            asked = app_.state.paper_question_counts.get(key, 0)
+            run_asked = app_.state.paper_questions_by_run.get(run_id, 0)
+            if current.max_paper_questions == 0 or asked >= current.max_paper_questions:
+                return _error(429, "The question limit for this paper is reached.", code="PAPER_QUESTION_LIMIT",
+                              limit=current.max_paper_questions)
+            if run_asked >= MAX_PAPER_QUESTIONS_PER_RUN:
+                return _error(429, "The question limit for this run is reached.", code="RUN_QUESTION_LIMIT",
+                              limit=MAX_PAPER_QUESTIONS_PER_RUN)
+            limited = rate_limited(app_.state.message_limiter, request)
+            if limited is not None:
+                return limited
+            app_.state.paper_questions_by_run[run_id] = run_asked + 1  # counted when accepted
+            app_.state.paper_question_counts[key] = asked + 1
+            history = list(app_.state.paper_chats.get(key, []))[-MAX_HISTORY:]
+            app_.state.paper_chats.setdefault(key, [])
+            if len(app_.state.paper_chats) > MAX_PAPER_CHAT_KEYS:  # bound memory: forget the oldest history
+                app_.state.paper_chats.pop(next(iter(app_.state.paper_chats)))
+        ctx = ChatContext(focus=run_papers[paper_id], run_papers=run_papers, texts=load_texts(current, run_id),
+                          cards={c.paper_id: c for c in result.cards}, language=result.request.language)
+        log = RunLogger(run_id, current.log_dir, current.secret_values())
+        llm = backend = None
+        try:
+            llm = RoleLLM(llm_factory("paper_chat", current), "paper_chat", app_.state.budget, log.log)
+            backend = search_factory(current)
+            reply = PaperChat(llm, backend, log.log).ask(ctx, body.question, history)
+        except ConfigError as exc:
+            return _error(503, f"Server configuration incomplete: {exc}", code="CONFIG_INCOMPLETE")
+        except QuotaExhausted as exc:
+            return quota_response(exc)
+        except LLMError as exc:
+            log.log("paper_chat_error", None, code=exc.code)
+            return _error(503, "The language model is unavailable right now. Please try again shortly.", code="LLM_UNAVAILABLE")
+        finally:
+            if llm is not None:
+                llm.detach()
+            if backend is not None and hasattr(backend, "close"):
+                backend.close()
+        with app_.state.paper_chat_lock:
+            chat = app_.state.paper_chats.setdefault(key, [])
+            chat.append({"question": body.question, "answer": reply.answer})
+            asked = app_.state.paper_question_counts.get(key, 0)
+            run_asked = app_.state.paper_questions_by_run.get(run_id, 0)
+        log.log("paper_chat", None, paper_id=paper_id, steps=reply.steps, openalex_calls=reply.openalex_calls,
+                tools=reply.tools_used, refs=[r["paper_id"] for r in reply.source_refs], dropped_refs=reply.dropped_refs)
+        return {
+            "answer": reply.answer, "source_refs": reply.source_refs, "steps": reply.steps,
+            "openalex_calls": reply.openalex_calls, "tools_used": reply.tools_used,
+            "questions_left_paper": max(0, current.max_paper_questions - asked),
+            "questions_left_run": max(0, MAX_PAPER_QUESTIONS_PER_RUN - run_asked),
+        }
 
     @app.get("/api/usage")
     def usage(request: Request) -> Dict[str, Any]:

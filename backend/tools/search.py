@@ -173,6 +173,21 @@ class OpenAlexClient:
         results = self._get("/works", params).get("results")
         return [w for w in results if isinstance(w, dict)] if isinstance(results, list) else []
 
+    def _filtered(self, filter_expr: str, limit: int, sort: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"filter": filter_expr, "per_page": max(1, min(limit, 100)), "select": WORK_FIELDS}
+        if sort:
+            params["sort"] = sort
+        results = self._get("/works", params).get("results")
+        return [w for w in results if isinstance(w, dict)] if isinstance(results, list) else []
+
+    def referenced_works(self, work_id: str, *, limit: int) -> List[Dict[str, Any]]:
+        """Works that `work_id` cites (its reference list), one request via the `cited_by:` filter."""
+        return self._filtered(f"cited_by:{work_id}", limit, sort="cited_by_count:desc")
+
+    def citing_works(self, work_id: str, *, limit: int) -> List[Dict[str, Any]]:
+        """Works that cite `work_id`, most cited first, one request via the `cites:` filter."""
+        return self._filtered(f"cites:{work_id}", limit, sort="cited_by_count:desc")
+
 
 @dataclass
 class SearchOutcome:
