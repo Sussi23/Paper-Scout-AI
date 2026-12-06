@@ -7,11 +7,12 @@ from __future__ import annotations
 
 from typing import Any, Optional, Tuple
 
-from backend.agent.schemas import CONFIDENCE_LEVELS, PaperAssessment, PaperMetadata, RelevanceLabel
+from backend.agent.schemas import CONFIDENCE_LEVELS, PAPER_TYPES, PaperAssessment, PaperMetadata, RelevanceLabel
 
 MIN_ABSTRACT_CHARS = 150
 ABSTRACT_REQUIRED = "ABSTRACT_REQUIRED"
 DEFAULT_CONFIDENCE = "medium"
+DEFAULT_PAPER_TYPE = "other"
 
 
 def has_usable_abstract(paper: PaperMetadata) -> bool:
@@ -24,6 +25,15 @@ def normalize_confidence(value: Any) -> str:
     if isinstance(value, str) and value.strip().lower() in CONFIDENCE_LEVELS:
         return value.strip().lower()
     return DEFAULT_CONFIDENCE
+
+
+def normalize_paper_type(value: Any) -> str:
+    """Map a model-supplied paper type to one of PAPER_TYPES; missing or invalid becomes "other" (never rejects)."""
+    if isinstance(value, str):
+        text = value.strip().lower().replace("-", "_").replace(" ", "_")
+        if text in PAPER_TYPES:
+            return text
+    return DEFAULT_PAPER_TYPE
 
 
 def enforce_label_rules(paper: PaperMetadata, assessment: PaperAssessment) -> Tuple[PaperAssessment, Optional[str]]:

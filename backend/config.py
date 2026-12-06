@@ -40,6 +40,16 @@ ENV_NAMES = (
     "CACHE_TTL_HOURS",
     "MAX_CLARIFY_TURNS",
     "SESSION_TTL_MINUTES",
+    "SCIMAGO_PATH",
+    "EXTRACT_MODEL",
+    "GAP_MODEL",
+    "FULLTEXT_ENABLED",
+    "MAX_FULLTEXT_PER_RUN",
+    "FULLTEXT_DAILY_LIMIT",
+    "FULLTEXT_CHARS_PER_PAPER",
+    "MAX_GAP_VERIFICATIONS",
+    "GAP_VERIFY_SEARCHES",
+    "MAX_PAPER_QUESTIONS",
 )
 
 _MISSING_HINTS = {
@@ -82,6 +92,16 @@ class Settings(BaseModel):
     cache_ttl_hours: float = 24.0
     max_clarify_turns: int = 3
     session_ttl_minutes: int = 120
+    scimago_path: Path = REPO_ROOT / "data" / "scimago" / "scimago_journals.csv"  # missing file = no rankings
+    extract_model: Optional[str] = None  # None = use gemini_model
+    gap_model: Optional[str] = None  # None = use gemini_model
+    fulltext_enabled: bool = False
+    max_fulltext_per_run: int = 10
+    fulltext_daily_limit: int = 300
+    fulltext_chars_per_paper: int = 12000
+    max_gap_verifications: int = 3
+    gap_verify_searches: int = 2
+    max_paper_questions: int = 5
 
     # -- secret access -------------------------------------------------------------------
     def gemini_key(self) -> Optional[str]:
@@ -135,6 +155,18 @@ def _parse_number(
         errors.append(f"{name}={value} must be between {lo} and {hi}.")
         return default
     return value
+
+
+def _parse_bool(name: str, raw: Optional[str], default: bool, errors: List[str]) -> bool:
+    if raw is None or raw.strip() == "":
+        return default
+    text = raw.strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    errors.append(f"{name}={raw!r} must be true or false.")
+    return default
 
 
 def _parse_limits(raw: Optional[str], errors: List[str]) -> Dict[str, int]:
@@ -214,6 +246,22 @@ def load_settings(
         cache_ttl_hours=_parse_number("CACHE_TTL_HOURS", values.get("CACHE_TTL_HOURS"), 24.0, float, 0.0, 720.0, errors),
         max_clarify_turns=_parse_number("MAX_CLARIFY_TURNS", values.get("MAX_CLARIFY_TURNS"), 3, int, 0, 10, errors),
         session_ttl_minutes=_parse_number("SESSION_TTL_MINUTES", values.get("SESSION_TTL_MINUTES"), 120, int, 1, 10080, errors),
+        scimago_path=_resolve_path(values.get("SCIMAGO_PATH", "data/scimago/scimago_journals.csv")),
+        extract_model=values.get("EXTRACT_MODEL") or None,
+        gap_model=values.get("GAP_MODEL") or None,
+        fulltext_enabled=_parse_bool("FULLTEXT_ENABLED", values.get("FULLTEXT_ENABLED"), False, errors),
+        max_fulltext_per_run=_parse_number("MAX_FULLTEXT_PER_RUN", values.get("MAX_FULLTEXT_PER_RUN"), 10, int, 0, 30, errors),
+        fulltext_daily_limit=_parse_number(
+            "FULLTEXT_DAILY_LIMIT", values.get("FULLTEXT_DAILY_LIMIT"), 300, int, 0, 100000, errors
+        ),
+        fulltext_chars_per_paper=_parse_number(
+            "FULLTEXT_CHARS_PER_PAPER", values.get("FULLTEXT_CHARS_PER_PAPER"), 12000, int, 1000, 50000, errors
+        ),
+        max_gap_verifications=_parse_number(
+            "MAX_GAP_VERIFICATIONS", values.get("MAX_GAP_VERIFICATIONS"), 3, int, 0, 10, errors
+        ),
+        gap_verify_searches=_parse_number("GAP_VERIFY_SEARCHES", values.get("GAP_VERIFY_SEARCHES"), 2, int, 1, 5, errors),
+        max_paper_questions=_parse_number("MAX_PAPER_QUESTIONS", values.get("MAX_PAPER_QUESTIONS"), 5, int, 0, 50, errors),
     )
     if errors:
         raise ConfigError("Invalid configuration:\n- " + "\n- ".join(errors))

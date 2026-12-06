@@ -31,8 +31,9 @@ budgets and holds the ground truth about every paper.
   number of searches. Returns only papers not seen earlier in this run.
 - find_related_papers(seed_paper_id, rationale, limit?): papers related to one seed paper. Costs 1 search
   from the same budget. The seed must already be labelled Relevant or Possibly Relevant.
-- record_screening(assessments, rationale): record {paper_id, label, reason, confidence} for papers you have
-  read. Free. Give `confidence` (high, medium or low) for every assessment.
+- record_screening(assessments, rationale): record {paper_id, label, reason, confidence, paper_type} for
+  papers you have read. Free. Give `confidence` (high, medium or low) and `paper_type` (review, method,
+  empirical, dataset_benchmark or other) for every assessment.
 - finish_research(reason): declare you are done.
 Every tool call needs a `rationale`: 1-2 sentences saying why you chose this step, citing what you observed
 in the previous results (for example "first query returned mostly surveys, so I narrow to empirical studies").

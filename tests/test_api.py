@@ -193,6 +193,7 @@ def test_api_contract_new_fields(api):
     rows = list(csv.reader(export.content.decode("utf-8-sig").splitlines()))
     assert rows[0] == [
         "Title", "Authors", "Year", "DOI", "Source URL", "Abstract", "Relevance", "Relevance Reason", "Confidence",
+        "Paper Type",  # appended in the chat-pipeline phase 3; older columns unchanged
     ]
     assert len(rows) - 1 == len(body["selected"]) == 3  # CSV still holds only the selected papers
 

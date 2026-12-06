@@ -93,4 +93,5 @@ def settings(tmp_path):
         log_dir=tmp_path / "logs",
         runs_dir=tmp_path / "runs",
         criteria_path=tmp_path / "no_such_criteria.md",
+        scimago_path=tmp_path / "no_such_scimago.csv",
     )

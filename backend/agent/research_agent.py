@@ -18,6 +18,7 @@ from backend.agent.schemas import (
     RelevanceLabel,
     ResearchRequest,
     ResearchResult,
+    ResultGroups,
     ScreenedEntry,
     ScreenedPaper,
     SelectedPaper,
@@ -25,6 +26,7 @@ from backend.agent.schemas import (
 from backend.agent.state import RunState
 from backend.agent.tool_registry import ToolRegistry
 from backend.config import Settings, load_settings
+from backend.tools.rankings import UNRANKED, Rankings, load_rankings
 from backend.tools.search import OpenAlexClient, SearchBackend
 
 logger = logging.getLogger(__name__)
@@ -78,8 +80,9 @@ def build_screened_papers(state: RunState, selected_ids: List[str]) -> List[Scre
     return papers
 
 
-def build_screened(state: RunState) -> List[ScreenedEntry]:
+def build_screened(state: RunState, rankings: Optional[Rankings] = None) -> List[ScreenedEntry]:
     """Every registry paper with full metadata (incl. abstract), screened or not, in discovery order."""
+    rankings = rankings or Rankings.disabled()
     entries = []
     for pid, meta in state.registry.items():
         assessment = state.assessments.get(pid)
@@ -91,8 +94,22 @@ def build_screened(state: RunState) -> List[ScreenedEntry]:
             confidence=assessment.confidence if assessment else None,
             found_by_step=origin.step if origin else 0,
             found_via="related" if origin and origin.tool == "find_related_papers" else "search",
+            paper_type=assessment.paper_type if assessment else None,
+            ranking=rankings.lookup(meta),
         ))
     return entries
+
+
+def build_groups(selected: List[SelectedPaper]) -> ResultGroups:
+    """Group the selected paper ids by paper type, venue type and SJR quartile (code only, order kept)."""
+    groups = ResultGroups()
+    for item in selected:
+        pid = item.metadata.paper_id
+        quartile = item.ranking.sjr_quartile if item.ranking and item.ranking.sjr_quartile else UNRANKED
+        groups.by_type.setdefault(item.paper_type, []).append(pid)
+        groups.by_venue_type.setdefault(item.metadata.venue_type or "unknown", []).append(pid)
+        groups.by_quartile.setdefault(quartile, []).append(pid)
+    return groups
 
 
 def build_funnel(state: RunState, selected_ids: List[str]) -> Funnel:
@@ -111,8 +128,11 @@ def build_funnel(state: RunState, selected_ids: List[str]) -> Funnel:
     )
 
 
-def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime] = None) -> ResearchResult:
+def build_result(
+    state: RunState, model: str, finished_at: Optional[dt.datetime] = None, rankings: Optional[Rankings] = None
+) -> ResearchResult:
     """Compute the final result. Status and metadata come from code and the registry, not the model."""
+    rankings = rankings or Rankings.disabled()
     request = state.request
     counts = state.label_counts()
     relevant = counts[RelevanceLabel.RELEVANT.value]
@@ -124,6 +144,8 @@ def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime]
             label=state.assessments[pid].label,
             reason=state.assessments[pid].reason,
             confidence=state.assessments[pid].confidence,
+            paper_type=state.assessments[pid].paper_type,
+            ranking=rankings.lookup(state.registry[pid]),
         )
         for pid in ids
     ]
@@ -158,9 +180,10 @@ def build_result(state: RunState, model: str, finished_at: Optional[dt.datetime]
         finished_at=finished_at or dt.datetime.now(dt.timezone.utc),
         screened_papers=build_screened_papers(state, ids),
         funnel=build_funnel(state, ids),
-        screened=build_screened(state),
+        screened=build_screened(state, rankings),
         model_version=state.model_version,
         models_tried=list(state.models_tried),
+        groups=build_groups(selected),
     )
 
 
@@ -304,7 +327,8 @@ def run_research(
     llm.detach()
     if owns_backend and hasattr(backend, "close"):
         backend.close()
-    result = build_result(state, model_name)
+    rankings = load_rankings(settings.scimago_path)
+    result = build_result(state, model_name, rankings=rankings)
     log.log("run_finished", None, status=result.status, terminated_by=result.terminated_by,
             relevant=result.label_counts.get(RelevanceLabel.RELEVANT.value, 0), searches_used=result.searches_used,
             model=model_name, models_tried=models_tried)

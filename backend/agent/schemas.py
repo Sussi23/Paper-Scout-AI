@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 MIN_YEAR = 1900
 CONFIDENCE_LEVELS = ("high", "medium", "low")
 Confidence = Literal["high", "medium", "low"]
+PAPER_TYPES = ("review", "method", "empirical", "dataset_benchmark", "other")
+PaperType = Literal["review", "method", "empirical", "dataset_benchmark", "other"]
 
 
 def max_year() -> int:
@@ -91,6 +93,23 @@ class PaperMetadata(BaseModel):
     source_url: str
     abstract: Optional[str] = None
     source: str = "openalex"
+    # venue / access data (added later, all optional, all read from OpenAlex by code; None = not given)
+    venue_name: Optional[str] = None  # primary_location.source.display_name
+    venue_type: Optional[str] = None  # primary_location.source.type (journal, conference, repository, ...)
+    publisher: Optional[str] = None  # primary_location.source.host_organization_name
+    issn_l: Optional[str] = None  # primary_location.source.issn_l, as NNNN-NNNN
+    work_type: Optional[str] = None  # work `type` (article, review, preprint, ...)
+    is_oa: Optional[bool] = None  # open_access.is_oa
+    cited_by_count: Optional[int] = None
+    has_fulltext: Optional[bool] = None  # has_content.grobid_xml (downloadable TEI XML)
+
+
+class VenueRanking(BaseModel):
+    """SCImago journal ranking matched by code from a local CSV (never from the LLM)."""
+
+    sjr_quartile: Optional[str] = None  # Q1..Q4
+    sjr_year: Optional[int] = None
+    sjr_title: Optional[str] = None
 
 
 class PaperAssessment(BaseModel):
@@ -102,6 +121,7 @@ class PaperAssessment(BaseModel):
     label: RelevanceLabel
     reason: str = Field(min_length=5, max_length=600)
     confidence: Confidence = "medium"
+    paper_type: PaperType = "other"
 
 
 class SelectedPaper(BaseModel):
@@ -111,6 +131,8 @@ class SelectedPaper(BaseModel):
     label: RelevanceLabel
     reason: str
     confidence: Confidence = "medium"
+    paper_type: PaperType = "other"
+    ranking: Optional[VenueRanking] = None  # None = journal not found in SCImago / rankings disabled
 
 
 class StepMetrics(BaseModel):
@@ -185,6 +207,8 @@ class ScreenedEntry(BaseModel):
     confidence: Optional[Confidence] = None
     found_by_step: int = 0
     found_via: Literal["search", "related"] = "search"
+    paper_type: Optional[PaperType] = None  # None when never screened
+    ranking: Optional[VenueRanking] = None
 
 
 class Funnel(BaseModel):
@@ -199,6 +223,14 @@ class Funnel(BaseModel):
     screened: int = 0
     selected: int = 0
     unscreened: int = 0  # unique_found - screened (added later; older results do not have it)
+
+
+class ResultGroups(BaseModel):
+    """Selected paper ids grouped by code (no LLM): by paper type, venue type and SJR quartile."""
+
+    by_type: Dict[str, List[str]] = Field(default_factory=dict)
+    by_venue_type: Dict[str, List[str]] = Field(default_factory=dict)  # "unknown" when OpenAlex has none
+    by_quartile: Dict[str, List[str]] = Field(default_factory=dict)  # Q1..Q4 or "Unranked"
 
 
 class ResearchResult(BaseModel):
@@ -225,3 +257,4 @@ class ResearchResult(BaseModel):
     screened: List[ScreenedEntry] = Field(default_factory=list)
     model_version: Optional[str] = None  # model version reported by the API (last value seen)
     models_tried: List[str] = Field(default_factory=list)  # model fallback: all models attempted; last = `model`
+    groups: Optional[ResultGroups] = None

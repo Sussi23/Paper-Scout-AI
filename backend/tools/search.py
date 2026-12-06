@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://api.openalex.org"
 WORK_FIELDS = (
     "id,doi,title,display_name,publication_year,authorships,primary_location,"
-    "best_oa_location,abstract_inverted_index"
-)
+    "best_oa_location,abstract_inverted_index,type,open_access,cited_by_count,has_content,content_urls"
+)  # root-level fields only (OpenAlex `select` does not accept nested properties)
 MAX_RETRY_WAIT_SECONDS = 10.0
 MAX_BATCH_IDS = 100  # OpenAlex allows up to 100 values in one OR filter
 
