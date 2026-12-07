@@ -94,6 +94,7 @@ def settings(tmp_path):
         runs_dir=tmp_path / "runs",
         criteria_path=tmp_path / "no_such_criteria.md",
         scimago_path=tmp_path / "no_such_scimago.csv",
+        fulltext_enabled=False,  # tests turn it on explicitly; never call the real content API
     )
 
 
